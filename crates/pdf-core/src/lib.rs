@@ -1,6 +1,8 @@
 pub mod content;
 pub mod document;
+pub mod export;
 pub mod geometry;
+pub mod rendering;
 pub mod scan;
 pub mod typography;
 

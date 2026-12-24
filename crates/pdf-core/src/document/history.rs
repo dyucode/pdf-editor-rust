@@ -18,6 +18,14 @@ impl RevisionHistory {
         &self.snapshots[self.cursor]
     }
 
+    pub fn snapshot(&self, rev: RevisionId) -> Option<&RevisionSnapshot> {
+        self.snapshots.iter().find(|s| s.revision == rev)
+    }
+
+    pub fn snapshots_mut(&mut self) -> &mut [RevisionSnapshot] {
+        &mut self.snapshots
+    }
+
     pub fn current_id(&self) -> RevisionId {
         self.current().revision
     }

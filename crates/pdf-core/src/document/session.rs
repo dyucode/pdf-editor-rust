@@ -74,10 +74,19 @@ impl DocumentSession {
         self.history.current().blocks.get(&id)
     }
 
+    pub fn block_at_revision(&self, rev: RevisionId, id: BlockId) -> Option<&EditableBlock> {
+        self.history.snapshot(rev)?.blocks.get(&id)
+    }
+
     pub fn blocks_on_page(&self, page_index: u32) -> Vec<&EditableBlock> {
-        let mut out: Vec<&EditableBlock> = self
-            .history
-            .current()
+        self.blocks_at_revision(self.current_revision(), page_index)
+    }
+
+    pub fn blocks_at_revision(&self, rev: RevisionId, page_index: u32) -> Vec<&EditableBlock> {
+        let Some(snap) = self.history.snapshot(rev) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&EditableBlock> = snap
             .blocks
             .values()
             .filter(|b| b.source.page_index() == page_index && b.current != BlockContent::Deleted)
@@ -87,15 +96,48 @@ impl DocumentSession {
     }
 
     pub fn resolved_dirty_blocks_on_page(&self, page_index: u32) -> Vec<&EditableBlock> {
-        let mut out: Vec<&EditableBlock> = self
-            .history
-            .current()
+        self.resolved_dirty_blocks_at_revision(self.current_revision(), page_index)
+    }
+
+    pub fn resolved_dirty_blocks_at_revision(
+        &self,
+        rev: RevisionId,
+        page_index: u32,
+    ) -> Vec<&EditableBlock> {
+        let Some(snap) = self.history.snapshot(rev) else {
+            return Vec::new();
+        };
+        let mut out: Vec<&EditableBlock> = snap
             .blocks
             .values()
             .filter(|b| b.source.page_index() == page_index && b.dirty)
             .collect();
         out.sort_by_key(|b| b.z_order);
         out
+    }
+
+    /// Injects asynchronously detected OCR blocks for `page_index` without adding an Undo step.
+    pub fn populate_detected_scan_blocks(&mut self, page_index: u32, ocr_blocks: Vec<EditableBlock>) {
+        let mut assigned = Vec::with_capacity(ocr_blocks.len());
+        for mut blk in ocr_blocks {
+            blk.id = BlockId(self.next_block_num);
+            self.next_block_num += 1;
+            blk.z_order = self.next_z_order;
+            self.next_z_order += 1;
+            blk.dirty = false;
+            assigned.push(blk);
+        }
+        for snap in self.history.snapshots_mut() {
+            // Avoid duplicating unedited OCR detections if called twice for the same page
+            snap.blocks.retain(|_, existing| {
+                !(existing.source.page_index() == page_index
+                    && existing.engine == BlockEngineKind::ScannedImage
+                    && !existing.dirty)
+            });
+            for blk in &assigned {
+                snap.blocks.insert(blk.id, blk.clone());
+            }
+        }
     }
 
     /// Commits an edit to `id`. Returns `Some(new_revision)` if state materially changed,

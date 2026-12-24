@@ -1,0 +1,22 @@
+pub mod document;
+pub mod geometry;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PdfCoreError {
+    #[error("PDF parse error: {0}")]
+    Parse(String),
+    #[error("Typography error: {0}")]
+    Typography(String),
+    #[error("OCR / Scan error: {0}")]
+    Scan(String),
+    #[error("Render error: {0}")]
+    Render(String),
+    #[error("Save / IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("External file modified on disk before save")]
+    ExternalModification,
+    #[error("Encrypted PDF requires password or unsupported cipher: {0}")]
+    Encrypted(String),
+}
+
+pub type Result<T> = std::result::Result<T, PdfCoreError>;

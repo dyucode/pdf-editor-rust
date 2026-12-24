@@ -1,0 +1,316 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::geometry::ParagraphGeometry;
+
+use super::capability::{BlockEngineKind, EditCapability};
+use super::history::RevisionHistory;
+use super::revision::{
+    BlockContent, BlockId, DocumentId, EditableBlock, RevisionId, RevisionSnapshot,
+    ScanRepairParams, SourceAnchor,
+};
+
+#[derive(Debug, Clone)]
+pub struct DocumentSession {
+    pub doc_id: DocumentId,
+    pub source_bytes: Arc<[u8]>,
+    history: RevisionHistory,
+    next_revision_num: u64,
+    next_block_num: u64,
+    next_z_order: u64,
+    saved_revision: RevisionId,
+}
+
+impl DocumentSession {
+    pub fn new(
+        doc_id: DocumentId,
+        source_bytes: Vec<u8>,
+        initial_blocks: Vec<EditableBlock>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        let mut max_block = 0u64;
+        let mut max_z = 0u64;
+        for blk in initial_blocks {
+            max_block = max_block.max(blk.id.0);
+            max_z = max_z.max(blk.z_order);
+            map.insert(blk.id, blk);
+        }
+        let initial = RevisionSnapshot {
+            revision: RevisionId(0),
+            blocks: map,
+        };
+        Self {
+            doc_id,
+            source_bytes: Arc::from(source_bytes.into_boxed_slice()),
+            history: RevisionHistory::new(initial),
+            next_revision_num: 1,
+            next_block_num: max_block + 1,
+            next_z_order: max_z + 1,
+            saved_revision: RevisionId(0),
+        }
+    }
+
+    pub fn current_revision(&self) -> RevisionId {
+        self.history.current_id()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.current_revision() != self.saved_revision
+    }
+
+    pub fn mark_saved(&mut self, rev: RevisionId) {
+        self.saved_revision = rev;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn block(&self, id: BlockId) -> Option<&EditableBlock> {
+        self.history.current().blocks.get(&id)
+    }
+
+    pub fn blocks_on_page(&self, page_index: u32) -> Vec<&EditableBlock> {
+        let mut out: Vec<&EditableBlock> = self
+            .history
+            .current()
+            .blocks
+            .values()
+            .filter(|b| b.source.page_index() == page_index && b.current != BlockContent::Deleted)
+            .collect();
+        out.sort_by_key(|b| b.z_order);
+        out
+    }
+
+    pub fn resolved_dirty_blocks_on_page(&self, page_index: u32) -> Vec<&EditableBlock> {
+        let mut out: Vec<&EditableBlock> = self
+            .history
+            .current()
+            .blocks
+            .values()
+            .filter(|b| b.source.page_index() == page_index && b.dirty)
+            .collect();
+        out.sort_by_key(|b| b.z_order);
+        out
+    }
+
+    /// Commits an edit to `id`. Returns `Some(new_revision)` if state materially changed,
+    /// or `None` if it was a no-op (leaving revision history untouched).
+    pub fn commit_block_edit(
+        &mut self,
+        id: BlockId,
+        new_content: BlockContent,
+        new_geometry: ParagraphGeometry,
+        scan_params: Option<ScanRepairParams>,
+    ) -> Option<RevisionId> {
+        let existing = self.history.current().blocks.get(&id)?;
+        let resolved_scan = scan_params.unwrap_or(existing.scan_params);
+        if existing.current == new_content
+            && existing.geometry == new_geometry
+            && existing.scan_params == resolved_scan
+        {
+            return None;
+        }
+
+        let mut next_blocks = self.history.current().blocks.clone();
+        let blk = next_blocks.get_mut(&id)?;
+        blk.current = new_content;
+        blk.geometry = new_geometry;
+        blk.scan_params = resolved_scan;
+        blk.version += 1;
+        blk.z_order = self.next_z_order;
+        self.next_z_order += 1;
+
+        let matches_original = !matches!(blk.source, SourceAnchor::Inserted { .. })
+            && blk.current == blk.original_content
+            && blk.geometry == blk.original_geometry
+            && blk.scan_params == ScanRepairParams::default();
+        blk.dirty = !matches_original;
+
+        let rev = RevisionId(self.next_revision_num);
+        self.next_revision_num += 1;
+        self.history.push(RevisionSnapshot {
+            revision: rev,
+            blocks: next_blocks,
+        });
+        Some(rev)
+    }
+
+    pub fn delete_block(&mut self, id: BlockId) -> Option<RevisionId> {
+        let geom = self.block(id)?.geometry;
+        self.commit_block_edit(id, BlockContent::Deleted, geom, None)
+    }
+
+    pub fn insert_new_block(
+        &mut self,
+        page_index: u32,
+        engine: BlockEngineKind,
+        content: BlockContent,
+        geometry: ParagraphGeometry,
+    ) -> (BlockId, RevisionId) {
+        let id = BlockId(self.next_block_num);
+        self.next_block_num += 1;
+        let z = self.next_z_order;
+        self.next_z_order += 1;
+        let capability = match engine {
+            BlockEngineKind::NativeVector => EditCapability::NativeEditable,
+            BlockEngineKind::ScannedImage => EditCapability::ScanEditable,
+        };
+        let blk = EditableBlock {
+            id,
+            engine,
+            capability,
+            source: SourceAnchor::Inserted { page_index },
+            original_content: content.clone(),
+            original_geometry: geometry,
+            current: content,
+            geometry,
+            scan_params: ScanRepairParams::default(),
+            z_order: z,
+            dirty: true,
+            version: 1,
+        };
+
+        let mut next_blocks = self.history.current().blocks.clone();
+        next_blocks.insert(id, blk);
+        let rev = RevisionId(self.next_revision_num);
+        self.next_revision_num += 1;
+        self.history.push(RevisionSnapshot {
+            revision: rev,
+            blocks: next_blocks,
+        });
+        (id, rev)
+    }
+
+    pub fn undo(&mut self) -> Option<RevisionId> {
+        self.history.undo()
+    }
+
+    pub fn redo(&mut self) -> Option<RevisionId> {
+        self.history.redo()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{ColorRgba, RichSpan, TextAlignment};
+    use crate::geometry::RectPt;
+
+    fn sample_content(text: &str) -> BlockContent {
+        BlockContent::Text {
+            spans: vec![RichSpan {
+                text: text.to_string(),
+                font_family: "SimSun".to_string(),
+                font_size_pt: 11.5,
+                color: ColorRgba::BLACK,
+                bold: false,
+                italic: false,
+            }],
+            line_height_factor: 1.35,
+            alignment: TextAlignment::Left,
+            auto_shrink: false,
+        }
+    }
+
+    fn make_block(id: u64, text: &str, y: f64) -> EditableBlock {
+        let rect = RectPt::new(50.0, y, 450.0, y + 40.0);
+        let geom = ParagraphGeometry::from_page_rect(rect);
+        let content = sample_content(text);
+        EditableBlock {
+            id: BlockId(id),
+            engine: BlockEngineKind::NativeVector,
+            capability: EditCapability::NativeEditable,
+            source: SourceAnchor::NativeGlyphs {
+                page_index: 0,
+                glyph_ids: vec![id * 10, id * 10 + 1],
+                original_bounds: rect,
+                source_font_postscript: "SimSun".to_string(),
+            },
+            original_content: content.clone(),
+            original_geometry: geom,
+            current: content,
+            geometry: geom,
+            scan_params: ScanRepairParams::default(),
+            z_order: id,
+            dirty: false,
+            version: 0,
+        }
+    }
+
+    #[test]
+    fn test_repeated_edits_on_same_block_id_resolve_to_single_block_and_noop_creates_no_revision() {
+        let raw_pdf = b"%PDF-1.7 immutable bytes".to_vec();
+        let b1 = make_block(1, "Original Paragraph A", 100.0);
+        let b2 = make_block(2, "Untouched Paragraph B", 200.0);
+
+        let mut sess = DocumentSession::new(DocumentId(1), raw_pdf.clone(), vec![b1.clone(), b2]);
+        assert_eq!(sess.current_revision(), RevisionId(0));
+        assert!(!sess.is_dirty());
+
+        let noop = sess.commit_block_edit(BlockId(1), b1.current.clone(), b1.geometry, None);
+        assert_eq!(noop, None);
+        assert_eq!(sess.current_revision(), RevisionId(0));
+        assert!(!sess.can_undo());
+
+        for i in 1..=10 {
+            let rev = sess
+                .commit_block_edit(
+                    BlockId(1),
+                    sample_content(&format!("Edited Version {i}")),
+                    b1.geometry,
+                    None,
+                )
+                .expect("should commit new revision");
+            assert_eq!(rev, RevisionId(i));
+        }
+        let moved_geom_1 = ParagraphGeometry::from_page_rect(RectPt::new(60.0, 110.0, 460.0, 150.0));
+        let moved_geom_2 = ParagraphGeometry::from_page_rect(RectPt::new(72.0, 125.0, 472.0, 165.0));
+        sess.commit_block_edit(BlockId(1), sample_content("Edited Version 10"), moved_geom_1, None);
+        sess.commit_block_edit(BlockId(1), sample_content("Edited Version 10"), moved_geom_2, None);
+        assert_eq!(sess.current_revision(), RevisionId(12));
+
+        let dirty = sess.resolved_dirty_blocks_on_page(0);
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].id, BlockId(1));
+        assert_eq!(dirty[0].current.plain_text(), "Edited Version 10");
+        assert_eq!(dirty[0].geometry, moved_geom_2);
+        assert_eq!(&*sess.source_bytes, raw_pdf.as_slice());
+
+        sess.undo();
+        sess.undo();
+        sess.undo();
+        let blk_after_undo = sess.block(BlockId(1)).unwrap();
+        assert_eq!(blk_after_undo.current.plain_text(), "Edited Version 9");
+        assert_eq!(blk_after_undo.geometry, b1.geometry);
+
+        sess.redo();
+        assert_eq!(
+            sess.block(BlockId(1)).unwrap().current.plain_text(),
+            "Edited Version 10"
+        );
+
+        let saved_rev = sess.current_revision();
+        sess.mark_saved(saved_rev);
+        assert!(!sess.is_dirty());
+        sess.delete_block(BlockId(1));
+        assert!(sess.is_dirty());
+        assert_eq!(sess.block(BlockId(1)).unwrap().current, BlockContent::Deleted);
+
+        let (new_id, _) = sess.insert_new_block(
+            0,
+            BlockEngineKind::NativeVector,
+            sample_content("Blank space note"),
+            ParagraphGeometry::from_page_rect(RectPt::new(80.0, 300.0, 260.0, 325.0)),
+        );
+        assert_eq!(sess.blocks_on_page(0).len(), 2); // BlockId(2) + new_id (since BlockId(1) was deleted)
+        assert_eq!(
+            sess.block(new_id).unwrap().current.plain_text(),
+            "Blank space note"
+        );
+    }
+}

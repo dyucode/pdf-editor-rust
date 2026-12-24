@@ -1,0 +1,443 @@
+use std::collections::{HashMap, HashSet};
+use lopdf::{Dictionary, Document, Object, ObjectId};
+
+use crate::Result;
+
+pub const MAX_FORM_RECURSION_DEPTH: usize = 12;
+
+pub fn resolve_page_object_id(doc: &Document, page_index: u32) -> Result<ObjectId> {
+    let pages = doc.get_pages();
+    pages
+        .get(&(page_index + 1))
+        .copied()
+        .ok_or_else(|| crate::PdfCoreError::Parse(format!("Page index {page_index} out of bounds")))
+}
+
+pub fn obj_as_f64(obj: &Object) -> Option<f64> {
+    match obj {
+        Object::Integer(i) => Some(*i as f64),
+        Object::Real(f) => Some(*f as f64),
+        _ => None,
+    }
+}
+
+pub fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
+    match obj {
+        Object::Dictionary(d) => Some(d),
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Stream(s) => Some(&s.dict),
+        _ => None,
+    }
+}
+
+pub fn resolve_obj<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
+        _ => obj,
+    }
+}
+
+pub fn get_inherited_page_attr<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Option<&'a Object> {
+    let mut current_id = Some(page_id);
+    let mut visited = HashSet::new();
+    while let Some(oid) = current_id {
+        if !visited.insert(oid) {
+            break;
+        }
+        let dict = doc.get_dictionary(oid).ok()?;
+        if let Ok(val) = dict.get(key) {
+            return Some(resolve_obj(doc, val));
+        }
+        current_id = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+    }
+    None
+}
+
+pub fn get_inherited_resources(doc: &Document, page_id: ObjectId) -> Dictionary {
+    if let Some(obj) = get_inherited_page_attr(doc, page_id, b"Resources") {
+        if let Some(d) = resolve_dict(doc, obj) {
+            return d.clone();
+        }
+    }
+    Dictionary::new()
+}
+
+pub fn get_page_content_stream_ids(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
+    let Ok(page_dict) = doc.get_dictionary(page_id) else {
+        return Vec::new();
+    };
+    let Ok(contents) = page_dict.get(b"Contents") else {
+        return Vec::new();
+    };
+    match contents {
+        Object::Reference(id) => vec![*id],
+        Object::Array(arr) => arr
+            .iter()
+            .filter_map(|item| item.as_reference().ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PdfFontInfo {
+    pub postscript_name: String,
+    pub is_two_byte_cid: bool,
+    pub to_unicode: HashMap<u32, String>,
+    pub widths: HashMap<u32, f64>,
+    pub default_width: f64,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl Default for PdfFontInfo {
+    fn default() -> Self {
+        Self {
+            postscript_name: "Helvetica".to_string(),
+            is_two_byte_cid: false,
+            to_unicode: HashMap::new(),
+            widths: HashMap::new(),
+            default_width: 556.0,
+            bold: false,
+            italic: false,
+        }
+    }
+}
+
+impl PdfFontInfo {
+    pub fn decode_bytes(&self, bytes: &[u8]) -> Vec<(Vec<u8>, u32, String)> {
+        let mut out = Vec::new();
+        if self.is_two_byte_cid {
+            let mut i = 0;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() {
+                    let code = ((bytes[i] as u32) << 8) | (bytes[i + 1] as u32);
+                    let raw = vec![bytes[i], bytes[i + 1]];
+                    let uni = self
+                        .to_unicode
+                        .get(&code)
+                        .cloned()
+                        .or_else(|| char::from_u32(code).map(|c| c.to_string()))
+                        .unwrap_or_else(|| "\u{FFFD}".to_string());
+                    out.push((raw, code, uni));
+                    i += 2;
+                } else {
+                    let code = bytes[i] as u32;
+                    let uni = self
+                        .to_unicode
+                        .get(&code)
+                        .cloned()
+                        .unwrap_or_else(|| (bytes[i] as char).to_string());
+                    out.push((vec![bytes[i]], code, uni));
+                    i += 1;
+                }
+            }
+        } else {
+            for &b in bytes {
+                let code = b as u32;
+                let uni = self
+                    .to_unicode
+                    .get(&code)
+                    .cloned()
+                    .unwrap_or_else(|| decode_win_ansi_byte(b).to_string());
+                out.push((vec![b], code, uni));
+            }
+        }
+        out
+    }
+
+    pub fn glyph_width_thousandths(&self, code: u32, unicode: &str) -> f64 {
+        if let Some(&w) = self.widths.get(&code) {
+            return w;
+        }
+        if self.is_two_byte_cid {
+            return self.default_width;
+        }
+        match unicode.chars().next() {
+            Some(' ') => 278.0,
+            Some('i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|') => 278.0,
+            Some('m' | 'w' | 'M' | 'W') => 833.0,
+            Some(c) if c.is_ascii_uppercase() => 667.0,
+            Some(c) if c > '\u{2E80}' => 1000.0,
+            _ => self.default_width,
+        }
+    }
+}
+
+fn decode_win_ansi_byte(b: u8) -> char {
+    match b {
+        0x80 => '€',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0x96 => '–',
+        0x97 => '—',
+        _ => b as char,
+    }
+}
+
+pub fn parse_fonts_from_resources(
+    doc: &Document,
+    resources: &Dictionary,
+) -> HashMap<Vec<u8>, PdfFontInfo> {
+    let mut map = HashMap::new();
+    let Ok(font_entry) = resources.get(b"Font") else {
+        return map;
+    };
+    let Some(font_dict) = resolve_dict(doc, font_entry) else {
+        return map;
+    };
+    for (name, f_obj) in font_dict.iter() {
+        if let Some(f_dict) = resolve_dict(doc, f_obj) {
+            map.insert(name.clone(), parse_single_font(doc, f_dict));
+        }
+    }
+    map
+}
+
+fn parse_single_font(doc: &Document, f_dict: &Dictionary) -> PdfFontInfo {
+    let subtype = f_dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .unwrap_or(b"Type1");
+    let base_font = f_dict
+        .get(b"BaseFont")
+        .ok()
+        .and_then(|o| o.as_name().ok())
+        .map(|n| String::from_utf8_lossy(n).to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let lower = base_font.to_ascii_lowercase();
+    let mut bold = lower.contains("bold") || lower.contains("heavy") || lower.contains("black");
+    let mut italic = lower.contains("italic") || lower.contains("oblique");
+
+    let is_type0 = subtype == b"Type0";
+    let mut default_width = if is_type0 { 1000.0 } else { 556.0 };
+    let mut widths = HashMap::new();
+
+    if is_type0 {
+        if let Ok(desc_obj) = f_dict.get(b"DescendantFonts") {
+            if let Object::Array(arr) = resolve_obj(doc, desc_obj) {
+                if let Some(first) = arr.first() {
+                    if let Some(cid_dict) = resolve_dict(doc, first) {
+                        if let Some(dw) = cid_dict
+                            .get(b"DW")
+                            .ok()
+                            .and_then(|o| obj_as_f64(resolve_obj(doc, o)))
+                        {
+                            default_width = dw;
+                        }
+                        if let Ok(w_obj) = cid_dict.get(b"W") {
+                            if let Object::Array(w_arr) = resolve_obj(doc, w_obj) {
+                                parse_cid_w_array(doc, w_arr, &mut widths);
+                            }
+                        }
+                        apply_descriptor_flags(doc, cid_dict, &mut bold, &mut italic);
+                    }
+                }
+            }
+        }
+    } else {
+        apply_descriptor_flags(doc, f_dict, &mut bold, &mut italic);
+        let first_char = f_dict
+            .get(b"FirstChar")
+            .ok()
+            .and_then(|o| resolve_obj(doc, o).as_i64().ok())
+            .unwrap_or(0) as u32;
+        if let Ok(w_obj) = f_dict.get(b"Widths") {
+            if let Object::Array(w_arr) = resolve_obj(doc, w_obj) {
+                for (idx, item) in w_arr.iter().enumerate() {
+                    if let Some(val) = obj_as_f64(resolve_obj(doc, item)) {
+                        widths.insert(first_char + idx as u32, val);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut to_unicode = HashMap::new();
+    if let Ok(tu_obj) = f_dict.get(b"ToUnicode") {
+        if let Object::Stream(s) = resolve_obj(doc, tu_obj) {
+            let bytes = s
+                .decompressed_content()
+                .unwrap_or_else(|_| s.content.clone());
+            parse_tounicode_cmap(&bytes, &mut to_unicode);
+        }
+    }
+
+    PdfFontInfo {
+        postscript_name: base_font,
+        is_two_byte_cid: is_type0,
+        to_unicode,
+        widths,
+        default_width,
+        bold,
+        italic,
+    }
+}
+
+fn apply_descriptor_flags(
+    doc: &Document,
+    font_dict: &Dictionary,
+    bold: &mut bool,
+    italic: &mut bool,
+) {
+    if let Ok(fd_obj) = font_dict.get(b"FontDescriptor") {
+        if let Some(fd) = resolve_dict(doc, fd_obj) {
+            if let Some(flags) = fd.get(b"Flags").ok().and_then(|o| o.as_i64().ok()) {
+                if (flags & (1 << 6)) != 0 {
+                    *italic = true;
+                }
+                if (flags & (1 << 18)) != 0 {
+                    *bold = true;
+                }
+            }
+        }
+    }
+}
+
+fn parse_cid_w_array(doc: &Document, w_arr: &[Object], out: &mut HashMap<u32, f64>) {
+    let mut i = 0;
+    while i + 1 < w_arr.len() {
+        let Some(c_first) = resolve_obj(doc, &w_arr[i]).as_i64().ok().map(|v| v as u32) else {
+            i += 1;
+            continue;
+        };
+        let next = resolve_obj(doc, &w_arr[i + 1]);
+        match next {
+            Object::Array(sub) => {
+                for (offset, w_item) in sub.iter().enumerate() {
+                    if let Some(w) = obj_as_f64(resolve_obj(doc, w_item)) {
+                        out.insert(c_first + offset as u32, w);
+                    }
+                }
+                i += 2;
+            }
+            _ => {
+                if i + 2 < w_arr.len() {
+                    if let (Some(c_last), Some(w)) = (
+                        resolve_obj(doc, next).as_i64().ok().map(|v| v as u32),
+                        obj_as_f64(resolve_obj(doc, &w_arr[i + 2])),
+                    ) {
+                        for cid in c_first..=c_last.min(c_first + 65535) {
+                            out.insert(cid, w);
+                        }
+                    }
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn parse_tounicode_cmap(data: &[u8], map: &mut HashMap<u32, String>) {
+    let text = String::from_utf8_lossy(data);
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "beginbfchar" {
+            i += 1;
+            while i < tokens.len() && tokens[i] != "endbfchar" {
+                if i + 1 < tokens.len() {
+                    if let (Some(src), Some(dst_str)) =
+                        (parse_hex_u32(tokens[i]), parse_hex_utf16(tokens[i + 1]))
+                    {
+                        map.insert(src, dst_str);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        } else if tokens[i] == "beginbfrange" {
+            i += 1;
+            while i < tokens.len() && tokens[i] != "endbfrange" {
+                if i + 2 < tokens.len() {
+                    if let (Some(start), Some(end)) =
+                        (parse_hex_u32(tokens[i]), parse_hex_u32(tokens[i + 1]))
+                    {
+                        let target = tokens[i + 2];
+                        if target.starts_with('[') {
+                            // Collect bracketed destinations
+                            let mut j = i + 2;
+                            let mut joined = String::new();
+                            while j < tokens.len() {
+                                joined.push_str(tokens[j]);
+                                joined.push(' ');
+                                if tokens[j].ends_with(']') {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            let inner = joined.trim().trim_start_matches('[').trim_end_matches(']');
+                            for (offset, hex_tok) in inner.split_whitespace().enumerate() {
+                                let code = start + offset as u32;
+                                if code <= end {
+                                    if let Some(s) = parse_hex_utf16(hex_tok) {
+                                        map.insert(code, s);
+                                    }
+                                }
+                            }
+                            i = (j + 1).min(tokens.len());
+                            continue;
+                        } else if let Some(base_str) = parse_hex_utf16(target) {
+                            let mut chars: Vec<u32> = base_str.chars().map(|c| c as u32).collect();
+                            for offset in 0..=(end.saturating_sub(start)).min(4096) {
+                                let s: String = chars
+                                    .iter()
+                                    .filter_map(|&cp| char::from_u32(cp))
+                                    .collect();
+                                if !s.is_empty() {
+                                    map.insert(start + offset, s);
+                                }
+                                if let Some(last) = chars.last_mut() {
+                                    *last += 1;
+                                }
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn parse_hex_u32(tok: &str) -> Option<u32> {
+    let clean = tok.trim().trim_start_matches('<').trim_end_matches('>');
+    if clean.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(clean, 16).ok()
+}
+
+fn parse_hex_utf16(tok: &str) -> Option<String> {
+    let clean = tok.trim().trim_start_matches('<').trim_end_matches('>');
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.len() <= 2 {
+        let b = u8::from_str_radix(clean, 16).ok()?;
+        return Some((b as char).to_string());
+    }
+    let mut u16s = Vec::new();
+    let mut idx = 0;
+    while idx + 4 <= clean.len() {
+        let unit = u16::from_str_radix(&clean[idx..idx + 4], 16).ok()?;
+        u16s.push(unit);
+        idx += 4;
+    }
+    String::from_utf16(&u16s).ok()
+}

@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lopdf = "0.48"
 thiserror = "2.0"

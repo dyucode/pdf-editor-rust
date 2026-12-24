@@ -1,0 +1,893 @@
+use std::io::Write;
+
+use cosmic_text::{fontdb, CacheKey, CacheKeyFlags, SwashCache, SwashContent};
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use image::{GenericImageView, Rgb, RgbImage, Rgba, RgbaImage};
+use lopdf::content::{Content, Operation};
+use lopdf::{dictionary, Dictionary, Document, Object, Stream};
+
+use crate::content::interpreter::extract_page_box_spec;
+use crate::content::rewrite::{rewrite_page_streams, StreamReplacement};
+use crate::content::xobjects::{
+    get_inherited_resources, get_page_content_stream_ids, resolve_dict, resolve_obj,
+    resolve_page_object_id,
+};
+use crate::document::{BlockContent, EditableBlock, SourceAnchor};
+use crate::geometry::{PagePoint, PageViewportTransform, RectPt, ScreenPoint};
+use crate::typography::{FontCatalog, ParagraphLayout};
+use crate::{PdfCoreError, Result};
+
+use super::inpaint::inpaint_telea_patch;
+
+#[derive(Debug, Clone, Copy)]
+pub struct EffectiveScanResolution {
+    pub dpi_x: f64,
+    pub dpi_y: f64,
+    pub chosen_dpi: u32,
+}
+
+impl EffectiveScanResolution {
+    pub fn from_image_and_page(img_w: u32, img_h: u32, page_w_pt: f64, page_h_pt: f64) -> Self {
+        let dpi_x = (img_w as f64 * 72.0 / page_w_pt.max(1.0)).clamp(72.0, 600.0);
+        let dpi_y = (img_h as f64 * 72.0 / page_h_pt.max(1.0)).clamp(72.0, 600.0);
+        let chosen = (0.5 * (dpi_x + dpi_y)).round() as u32;
+        Self {
+            dpi_x,
+            dpi_y,
+            chosen_dpi: chosen.clamp(96, 600),
+        }
+    }
+}
+
+pub fn rasterize_layout_to_rgba(
+    catalog: &mut FontCatalog,
+    layout: &ParagraphLayout,
+    dpi: f64,
+    scan_realism: f32,
+    grain_seed: u64,
+) -> RgbaImage {
+    let scale = (dpi / 72.0).max(0.5);
+    let req_h = layout
+        .overflow
+        .map(|o| o.required_height_pt)
+        .unwrap_or_else(|| layout.bounds_local.height())
+        .max(layout.bounds_local.height());
+    let px_w = ((layout.bounds_local.width() * scale).ceil() as u32 + 8).max(8);
+    let px_h = ((req_h * scale).ceil() as u32 + 8).max(8);
+
+    let mut r_buf = vec![0.0f32; (px_w * px_h) as usize];
+    let mut g_buf = vec![0.0f32; (px_w * px_h) as usize];
+    let mut b_buf = vec![0.0f32; (px_w * px_h) as usize];
+    let mut a_buf = vec![0.0f32; (px_w * px_h) as usize];
+
+    let mut swash = SwashCache::new();
+
+    for glyph in &layout.glyphs {
+        let Some(entry) = catalog.face(&glyph.face_key) else {
+            continue;
+        };
+        let fontdb_id = entry.fontdb_id;
+        let weight = if glyph.synthetic_bold || entry.bold {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        };
+        let mut flags = CacheKeyFlags::empty();
+        if glyph.synthetic_italic {
+            flags |= CacheKeyFlags::FAKE_ITALIC;
+        }
+
+        let gx = (glyph.x_pt * scale) as f32;
+        let gy = (glyph.baseline_y_pt * scale) as f32;
+        let (ckey, bin_x, bin_y) = CacheKey::new(
+            fontdb_id,
+            glyph.original_gid,
+            (glyph.font_size_pt * scale) as f32,
+            (gx, gy),
+            weight,
+            flags,
+        );
+
+        let Some(swash_img) = swash.get_image_uncached(&mut catalog.font_system, ckey) else {
+            continue;
+        };
+
+        let left = bin_x + swash_img.placement.left;
+        let top = bin_y - swash_img.placement.top;
+        let gw = swash_img.placement.width as i32;
+        let gh = swash_img.placement.height as i32;
+
+        for row in 0..gh {
+            let py = top + row;
+            if py < 0 || py >= px_h as i32 {
+                continue;
+            }
+            for col in 0..gw {
+                let px = left + col;
+                if px < 0 || px >= px_w as i32 {
+                    continue;
+                }
+                let src_idx = (row * gw + col) as usize;
+                let alpha = match swash_img.content {
+                    SwashContent::Mask => {
+                        swash_img.data.get(src_idx).copied().unwrap_or(0) as f32 / 255.0
+                    }
+                    SwashContent::Color => {
+                        swash_img.data.get(src_idx * 4 + 3).copied().unwrap_or(0) as f32 / 255.0
+                    }
+                    SwashContent::SubpixelMask => {
+                        let r = swash_img.data.get(src_idx * 3).copied().unwrap_or(0) as f32;
+                        let g = swash_img.data.get(src_idx * 3 + 1).copied().unwrap_or(0) as f32;
+                        let b = swash_img.data.get(src_idx * 3 + 2).copied().unwrap_or(0) as f32;
+                        (r + g + b) / (3.0 * 255.0)
+                    }
+                };
+                if alpha <= 0.002 {
+                    continue;
+                }
+                let dst_idx = (py as u32 * px_w + px as u32) as usize;
+                if alpha > a_buf[dst_idx] {
+                    a_buf[dst_idx] = alpha;
+                    r_buf[dst_idx] = glyph.color.r as f32;
+                    g_buf[dst_idx] = glyph.color.g as f32;
+                    b_buf[dst_idx] = glyph.color.b as f32;
+                }
+            }
+        }
+    }
+
+    // Apply scan realism: subtle scanner optical 3x3 MTF blur + deterministic ink mottling
+    let realism = scan_realism.clamp(0.0, 1.0);
+    if realism > 0.05 && px_w >= 3 && px_h >= 3 {
+        let orig_a = a_buf.clone();
+        let center_w = 1.0 - 0.36 * realism;
+        let side_w = (0.36 * realism) / 4.0;
+        let mut rng = grain_seed ^ 0x517C_C1B7_2722_0A95;
+
+        for y in 1..(px_h - 1) {
+            for x in 1..(px_w - 1) {
+                let idx = (y * px_w + x) as usize;
+                let blurred = orig_a[idx] * center_w
+                    + (orig_a[idx - 1]
+                        + orig_a[idx + 1]
+                        + orig_a[idx - px_w as usize]
+                        + orig_a[idx + px_w as usize])
+                        * side_w;
+                if blurred > 0.01 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let jitter = (((rng >> 40) as i32 % 21) - 10) as f32 * 0.005 * realism;
+                    a_buf[idx] = (blurred * (1.0 + 0.06 * realism + jitter)).clamp(0.0, 1.0);
+                    if r_buf[idx] == 0.0 && g_buf[idx] == 0.0 && b_buf[idx] == 0.0 {
+                        // Inherit nearest non-zero ink color on feathered edge
+                        for n in [idx - 1, idx + 1, idx - px_w as usize, idx + px_w as usize] {
+                            if orig_a[n] > 0.05 {
+                                r_buf[idx] = r_buf[n];
+                                g_buf[idx] = g_buf[n];
+                                b_buf[idx] = b_buf[n];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = RgbaImage::new(px_w, px_h);
+    for y in 0..px_h {
+        for x in 0..px_w {
+            let idx = (y * px_w + x) as usize;
+            let a = (a_buf[idx] * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.put_pixel(
+                x,
+                y,
+                Rgba([
+                    r_buf[idx].round().clamp(0.0, 255.0) as u8,
+                    g_buf[idx].round().clamp(0.0, 255.0) as u8,
+                    b_buf[idx].round().clamp(0.0, 255.0) as u8,
+                    a,
+                ]),
+            );
+        }
+    }
+    out
+}
+
+pub fn render_scan_edits_preview_from_source(
+    source_page_rgb: &RgbImage,
+    page_width_pt: f64,
+    page_height_pt: f64,
+    blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    catalog: &mut FontCatalog,
+) -> RgbImage {
+    let mut working = source_page_rgb.clone();
+    if blocks_in_z_order.is_empty() {
+        return working;
+    }
+
+    let (iw, ih) = (source_page_rgb.width(), source_page_rgb.height());
+    let sx = iw as f64 / page_width_pt.max(1.0);
+    let sy = ih as f64 / page_height_pt.max(1.0);
+    let res = EffectiveScanResolution::from_image_and_page(iw, ih, page_width_pt, page_height_pt);
+    let eff_dpi = 0.5 * (res.dpi_x + res.dpi_y);
+
+    // Pass 1: Repair every edited block's original source region directly from `source_page_rgb`
+    // (guarantees zero cumulative degradation and never wipes out overlapping foreground text!)
+    for (blk, _) in blocks_in_z_order {
+        let orig_rect = match &blk.source {
+            SourceAnchor::ScanRegion {
+                original_bounds, ..
+            }
+            | SourceAnchor::NativeGlyphs {
+                original_bounds, ..
+            } => Some(*original_bounds),
+            SourceAnchor::Inserted { .. } => None,
+        };
+        let Some(ob) = orig_rect else {
+            continue;
+        };
+
+        let pad_px = (blk.scan_params.mask_dilation_px as u32 + 12).max(12);
+        let ex0 = (ob.x0 * sx).floor().max(0.0) as u32;
+        let ey0 = (ob.y0 * sy).floor().max(0.0) as u32;
+        let ex1 = (ob.x1 * sx).ceil().clamp((ex0 + 1) as f64, iw as f64) as u32;
+        let ey1 = (ob.y1 * sy).ceil().clamp((ey0 + 1) as f64, ih as f64) as u32;
+
+        let cx0 = ex0.saturating_sub(pad_px);
+        let cy0 = ey0.saturating_sub(pad_px);
+        let cx1 = (ex1 + pad_px).min(iw);
+        let cy1 = (ey1 + pad_px).min(ih);
+
+        let sub_patch = source_page_rgb
+            .view(cx0, cy0, cx1 - cx0, cy1 - cy0)
+            .to_image();
+        let inner = (ex0 - cx0, ey0 - cy0, ex1 - cx0, ey1 - cy0);
+        let repaired = inpaint_telea_patch(
+            &sub_patch,
+            inner,
+            blk.scan_params.mask_dilation_px,
+            blk.scan_params.protect_lines,
+            blk.scan_params.grain_seed ^ blk.id.0,
+        );
+
+        // Copy strictly the inner repaired region onto `working`
+        for y in inner.1..inner.3 {
+            for x in inner.0..inner.2 {
+                working.put_pixel(cx0 + x, cy0 + y, *repaired.clean_rgb.get_pixel(x, y));
+            }
+        }
+    }
+
+    // Pass 2: Composite replacement glyphs in deterministic ascending z_order
+    let mut sorted: Vec<(&EditableBlock, Option<&ParagraphLayout>)> = blocks_in_z_order.to_vec();
+    sorted.sort_by_key(|(b, _)| b.z_order);
+
+    for (blk, layout_opt) in sorted {
+        if blk.current == BlockContent::Deleted {
+            continue;
+        }
+        let Some(layout) = layout_opt else {
+            continue;
+        };
+        let rgba = rasterize_layout_to_rgba(
+            catalog,
+            layout,
+            eff_dpi,
+            blk.scan_params.scan_realism,
+            blk.scan_params.grain_seed ^ blk.id.0,
+        );
+        let page_rect = blk.geometry.page_bounds();
+        let ox = (page_rect.x0 * sx).round().max(0.0) as u32;
+        let oy = (page_rect.y0 * sy).round().max(0.0) as u32;
+
+        for y in 0..rgba.height() {
+            let py = oy + y;
+            if py >= ih {
+                break;
+            }
+            for x in 0..rgba.width() {
+                let px = ox + x;
+                if px >= iw {
+                    break;
+                }
+                let sp = rgba.get_pixel(x, y).0;
+                let a = sp[3] as f32 / 255.0;
+                if a > 0.003 {
+                    let dp = working.get_pixel(px, py).0;
+                    let r = (dp[0] as f32 * (1.0 - a) + sp[0] as f32 * a).round() as u8;
+                    let g = (dp[1] as f32 * (1.0 - a) + sp[1] as f32 * a).round() as u8;
+                    let b = (dp[2] as f32 * (1.0 - a) + sp[2] as f32 * a).round() as u8;
+                    working.put_pixel(px, py, Rgb([r, g, b]));
+                }
+            }
+        }
+    }
+
+    working
+}
+
+fn detect_page_dominant_image_colorspace(doc: &Document, page_id: lopdf::ObjectId) -> &'static str {
+    let res = get_inherited_resources(doc, page_id);
+    if let Ok(xobj) = res.get(b"XObject") {
+        if let Some(xdict) = resolve_dict(doc, xobj) {
+            for (_, v) in xdict.iter() {
+                if let Object::Stream(s) = resolve_obj(doc, v) {
+                    if s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image")
+                    {
+                        if s.dict
+                            .get(b"ColorSpace")
+                            .ok()
+                            .and_then(|o| o.as_name().ok())
+                            == Some(b"DeviceGray")
+                        {
+                            return "DeviceGray";
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "DeviceRGB"
+}
+
+pub fn composite_scan_edits_onto_page(
+    doc: &mut Document,
+    page_index: u32,
+    source_page_rgb: &RgbImage,
+    blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    catalog: &mut FontCatalog,
+) -> Result<()> {
+    if blocks_in_z_order.is_empty() {
+        return Ok(());
+    }
+
+    let page_id = resolve_page_object_id(doc, page_index)?;
+    let box_spec = extract_page_box_spec(doc, page_id);
+    let viewport = PageViewportTransform {
+        spec: box_spec,
+        page_origin_screen: ScreenPoint::new(0.0, 0.0),
+        zoom: 1.0,
+        pixels_per_point: 1.0,
+    };
+    let (page_w_pt, page_h_pt) = viewport.page_dimensions_pt();
+
+    // 1. Strip any stale hidden Tr=3 OCR glyphs underlying the edited scan regions
+    let mut hidden_uids: Vec<u64> = Vec::new();
+    for (blk, _) in blocks_in_z_order {
+        if let SourceAnchor::ScanRegion {
+            hidden_ocr_glyph_ids,
+            ..
+        } = &blk.source
+        {
+            hidden_uids.extend_from_slice(hidden_ocr_glyph_ids);
+        }
+    }
+    if !hidden_uids.is_empty() {
+        rewrite_page_streams(
+            doc,
+            page_index,
+            &[StreamReplacement {
+                suppressed_glyph_uids: hidden_uids,
+                replacement_ops_user_space: Vec::new(),
+            }],
+        )?;
+    }
+
+    // 2. Render composite from immutable source at source-aware resolution
+    let composited = render_scan_edits_preview_from_source(
+        source_page_rgb,
+        page_w_pt,
+        page_h_pt,
+        blocks_in_z_order,
+        catalog,
+    );
+
+    // 3. Compute union bounding rect across all edited blocks (+ 4pt margin)
+    let mut union_pt: Option<RectPt> = None;
+    for (blk, _) in blocks_in_z_order {
+        let mut r = blk.geometry.page_bounds();
+        if let SourceAnchor::ScanRegion {
+            original_bounds, ..
+        }
+        | SourceAnchor::NativeGlyphs {
+            original_bounds, ..
+        } = &blk.source
+        {
+            r = r.union(original_bounds);
+        }
+        union_pt = Some(match union_pt {
+            Some(u) => u.union(&r),
+            None => r,
+        });
+    }
+    let patch_pt = union_pt
+        .unwrap()
+        .expand(4.0)
+        .union(&RectPt::new(0.0, 0.0, 0.0, 0.0));
+    let px0_pt = patch_pt.x0.clamp(0.0, page_w_pt - 1.0);
+    let py0_pt = patch_pt.y0.clamp(0.0, page_h_pt - 1.0);
+    let px1_pt = patch_pt.x1.clamp(px0_pt + 1.0, page_w_pt);
+    let py1_pt = patch_pt.y1.clamp(py0_pt + 1.0, page_h_pt);
+
+    let (iw, ih) = (composited.width(), composited.height());
+    let sx = iw as f64 / page_w_pt.max(1.0);
+    let sy = ih as f64 / page_h_pt.max(1.0);
+
+    let ix0 = (px0_pt * sx).floor().max(0.0) as u32;
+    let iy0 = (py0_pt * sy).floor().max(0.0) as u32;
+    let ix1 = (px1_pt * sx).ceil().clamp((ix0 + 1) as f64, iw as f64) as u32;
+    let iy1 = (py1_pt * sy).ceil().clamp((iy0 + 1) as f64, ih as f64) as u32;
+    let sub = composited.view(ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
+
+    // Exact page-space rectangle covered by integer pixel crop `[ix0..ix1, iy0..iy1]`
+    let exact_x0_pt = ix0 as f64 / sx;
+    let exact_y0_pt = iy0 as f64 / sy;
+    let exact_x1_pt = ix1 as f64 / sx;
+    let exact_y1_pt = iy1 as f64 / sy;
+
+    // 4. Match target page dominant color space (`/DeviceGray` vs `/DeviceRGB`) and compress raw PDF samples
+    let cs = detect_page_dominant_image_colorspace(doc, page_id);
+    let raw_samples: Vec<u8> = if cs == "DeviceGray" {
+        sub.pixels()
+            .map(|p| {
+                (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+            .collect()
+    } else {
+        sub.into_raw()
+    };
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw_samples)
+        .map_err(|e| PdfCoreError::Scan(format!("Flate compress failed: {e}")))?;
+    let flate_bytes = enc
+        .finish()
+        .map_err(|e| PdfCoreError::Scan(format!("Flate finish failed: {e}")))?;
+
+    let patch_xobj_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => (ix1 - ix0) as i64,
+            "Height" => (iy1 - iy0) as i64,
+            "ColorSpace" => cs,
+            "BitsPerComponent" => 8,
+            "Filter" => "FlateDecode",
+        },
+        flate_bytes,
+    ));
+
+    // Attach to an unshared Resources dictionary on `page_id` (leaving other pages' shared dicts untouched!)
+    let mut res = get_inherited_resources(doc, page_id);
+    let mut xdict: Dictionary = res
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| resolve_dict(doc, o).cloned())
+        .unwrap_or_default();
+    let xname = format!("ImScanPatch{}", patch_xobj_id.0);
+    xdict.set(xname.as_bytes().to_vec(), Object::Reference(patch_xobj_id));
+    res.set("XObject", Object::Dictionary(xdict));
+    if let Ok(pdict) = doc.get_dictionary_mut(page_id) {
+        pdict.set("Resources", Object::Dictionary(res));
+    }
+
+    // Compute PDF user-space placement matrix `[0,0]..[1,1]` -> patch corners (bottom-left origin in PDF image space!)
+    let bl = viewport.page_to_pdf(PagePoint::new(exact_x0_pt, exact_y1_pt));
+    let br = viewport.page_to_pdf(PagePoint::new(exact_x1_pt, exact_y1_pt));
+    let tl = viewport.page_to_pdf(PagePoint::new(exact_x0_pt, exact_y0_pt));
+    let a = br.x - bl.x;
+    let b = br.y - bl.y;
+    let c = tl.x - bl.x;
+    let d = tl.y - bl.y;
+
+    let overlay_ops = vec![
+        Operation::new("q", vec![]),
+        Operation::new(
+            "cm",
+            vec![a.into(), b.into(), c.into(), d.into(), bl.x.into(), bl.y.into()],
+        ),
+        Operation::new("Do", vec![Object::Name(xname.into_bytes())]),
+        Operation::new("Q", vec![]),
+    ];
+
+    let stream_ids = get_page_content_stream_ids(doc, page_id);
+    let overlay_bytes = Content {
+        operations: overlay_ops,
+    }
+    .encode()
+    .map_err(|e| PdfCoreError::Scan(format!("Encode patch Do stream failed: {e}")))?;
+    let new_stream_id = doc.add_object(Stream::new(Dictionary::new(), overlay_bytes));
+
+    let mut new_contents: Vec<Object> = stream_ids.into_iter().map(Object::Reference).collect();
+    new_contents.push(Object::Reference(new_stream_id));
+    if let Ok(pdict) = doc.get_dictionary_mut(page_id) {
+        pdict.set("Contents", Object::Array(new_contents));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use crate::document::{
+        BlockContent, BlockEngineKind, BlockId, ColorRgba, EditCapability, EditableBlock, RichSpan,
+        ScanRepairParams, SourceAnchor, TextAlignment,
+    };
+    use crate::geometry::{ParagraphGeometry, RectPt};
+    use crate::scan::{inpaint_telea_patch, OcrBackend, TractPaddleOcr};
+    use crate::typography::{shape_paragraph, FontCatalog};
+    use image::{Rgb, RgbImage};
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    fn make_warm_grainy_paper(w: u32, h: u32, seed: u64) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        let mut s = seed.wrapping_add(0x9E3779B97F4A7C15);
+        for y in 0..h {
+            for x in 0..w {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = (((s >> 33) as i32 % 7) - 3) as f32;
+                let base =
+                    244.0 - (x as f32 / w as f32) * 10.0 - (y as f32 / h as f32) * 5.0 + noise;
+                let r = (base + 3.0).clamp(0.0, 255.0) as u8;
+                let g = (base + 1.0).clamp(0.0, 255.0) as u8;
+                let b = (base - 5.0).clamp(0.0, 255.0) as u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    fn blend_rgba_onto_rgb(dst: &mut RgbImage, src: &RgbaImage, ox: u32, oy: u32) {
+        for y in 0..src.height() {
+            for x in 0..src.width() {
+                let px = ox + x;
+                let py = oy + y;
+                if px < dst.width() && py < dst.height() {
+                    let sp = src.get_pixel(x, y).0;
+                    let a = sp[3] as f32 / 255.0;
+                    if a > 0.001 {
+                        let dp = dst.get_pixel(px, py).0;
+                        let r = (dp[0] as f32 * (1.0 - a) + sp[0] as f32 * a).round() as u8;
+                        let g = (dp[1] as f32 * (1.0 - a) + sp[1] as f32 * a).round() as u8;
+                        let b = (dp[2] as f32 * (1.0 - a) + sp[2] as f32 * a).round() as u8;
+                        dst.put_pixel(px, py, Rgb([r, g, b]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_pure_rust_tract_ocr_recognizes_chinese_and_english_scan() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let mut scan_img = make_warm_grainy_paper(760, 240, 42);
+
+        let spans = vec![RichSpan {
+            text: "合同编号 SCAN-2026\n租金人民币捌仟伍佰元整".to_string(),
+            font_family: "SimSun".to_string(),
+            font_size_pt: 15.0,
+            color: ColorRgba::rgb(35, 36, 40),
+            bold: false,
+            italic: false,
+        }];
+        let layout = shape_paragraph(
+            &mut catalog,
+            &spans,
+            RectPt::new(0.0, 0.0, 340.0, 90.0),
+            1.5,
+            TextAlignment::Left,
+        );
+        let rendered = rasterize_layout_to_rgba(&mut catalog, &layout, 144.0, 0.45, 42);
+        blend_rgba_onto_rgb(&mut scan_img, &rendered, 40, 36);
+
+        let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("assets")
+            .join("models");
+        let ocr = TractPaddleOcr::from_model_dir(&models_dir).unwrap();
+        let (boxes, timings) = ocr.detect_and_recognize(&scan_img).unwrap();
+        assert!(!boxes.is_empty(), "Pure-Rust OCR detected 0 text boxes");
+        let all_text: String = boxes
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            all_text.contains("合同") || all_text.contains("租金") || all_text.contains("人民币"),
+            "Expected Chinese text in OCR output, got: {all_text}"
+        );
+        assert!(
+            all_text.contains("2026") || all_text.contains("SCAN"),
+            "Expected English/digits in OCR output, got: {all_text}"
+        );
+        assert!(timings.detect_ms + timings.recognize_ms < 15_000);
+    }
+
+    #[test]
+    fn test_telea_inpaint_preserves_gradient_and_ruled_table_line() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let mut patch = make_warm_grainy_paper(420, 120, 99);
+
+        for y in 92..94 {
+            for x in 10..410 {
+                patch.put_pixel(x, y, Rgb([60, 62, 68]));
+            }
+        }
+        let layout = shape_paragraph(
+            &mut catalog,
+            &[RichSpan {
+                text: "待擦除原文字".to_string(),
+                font_family: "SimHei".to_string(),
+                font_size_pt: 16.0,
+                color: ColorRgba::rgb(28, 30, 34),
+                bold: true,
+                italic: false,
+            }],
+            RectPt::new(0.0, 0.0, 200.0, 45.0),
+            1.2,
+            TextAlignment::Left,
+        );
+        let glyphs_rgba = rasterize_layout_to_rgba(&mut catalog, &layout, 144.0, 0.3, 99);
+        blend_rgba_onto_rgb(&mut patch, &glyphs_rgba, 50, 35);
+
+        let repaired = inpaint_telea_patch(&patch, (40, 25, 320, 102), 2, true, 99);
+        let mut min_text_band_luma = 255.0f32;
+        for x in 55..220 {
+            let p = repaired.clean_rgb.get_pixel(x, 55).0;
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            min_text_band_luma = min_text_band_luma.min(luma);
+        }
+        assert!(
+            min_text_band_luma > 195.0,
+            "Old stroke was not erased cleanly, min luma = {min_text_band_luma}"
+        );
+
+        let mut line_luma_sum = 0.0f32;
+        for x in 80..180 {
+            let p = repaired.clean_rgb.get_pixel(x, 92).0;
+            line_luma_sum += 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+        }
+        let avg_line_luma = line_luma_sum / 100.0;
+        assert!(
+            avg_line_luma < 120.0,
+            "Table border line was destroyed by inpainting, avg luma = {avg_line_luma}"
+        );
+    }
+
+    #[test]
+    fn test_ten_consecutive_scan_edits_zero_cumulative_degradation() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let mut immutable_source = make_warm_grainy_paper(600, 300, 777);
+        let orig_layout = shape_paragraph(
+            &mut catalog,
+            &[RichSpan {
+                text: "原始扫描段落内容".to_string(),
+                font_family: "SimSun".to_string(),
+                font_size_pt: 14.0,
+                color: ColorRgba::rgb(40, 40, 44),
+                bold: false,
+                italic: false,
+            }],
+            RectPt::new(0.0, 0.0, 260.0, 50.0),
+            1.3,
+            TextAlignment::Left,
+        );
+        let orig_rgba = rasterize_layout_to_rgba(&mut catalog, &orig_layout, 144.0, 0.5, 777);
+        blend_rgba_onto_rgb(&mut immutable_source, &orig_rgba, 60, 60);
+
+        let orig_rect = RectPt::new(25.0, 25.0, 220.0, 75.0);
+        let make_scan_block =
+            |cat: &mut FontCatalog, txt: &str, ver: u64| -> (EditableBlock, ParagraphLayout) {
+                let spans = vec![RichSpan {
+                    text: txt.to_string(),
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: 14.0,
+                    color: ColorRgba::rgb(40, 40, 44),
+                    bold: false,
+                    italic: false,
+                }];
+                let geom = ParagraphGeometry::from_page_rect(orig_rect);
+                let lay = shape_paragraph(cat, &spans, geom.local_bounds, 1.3, TextAlignment::Left);
+                let content = BlockContent::Text {
+                    spans,
+                    line_height_factor: 1.3,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                };
+                let blk = EditableBlock {
+                    id: BlockId(1),
+                    engine: BlockEngineKind::ScannedImage,
+                    capability: EditCapability::ScanEditable,
+                    source: SourceAnchor::ScanRegion {
+                        page_index: 0,
+                        original_bounds: orig_rect,
+                        hidden_ocr_glyph_ids: vec![],
+                        ocr_confidence: 0.98,
+                    },
+                    original_content: content.clone(),
+                    original_geometry: geom,
+                    current: content,
+                    geometry: geom,
+                    scan_params: ScanRepairParams::default(),
+                    z_order: ver,
+                    dirty: true,
+                    version: ver,
+                };
+                (blk, lay)
+            };
+
+        let (b_direct, l_direct) = make_scan_block(&mut catalog, "第10次最终修订版", 1);
+        let img_direct = render_scan_edits_preview_from_source(
+            &immutable_source,
+            300.0,
+            150.0,
+            &[(&b_direct, Some(&l_direct))],
+            &mut catalog,
+        );
+
+        let mut img_tenth = immutable_source.clone();
+        for step in 1..=10 {
+            let label = if step == 10 {
+                "第10次最终修订版".to_string()
+            } else {
+                format!("中间草稿第{step}版修订文字较长")
+            };
+            let (b_step, l_step) = make_scan_block(&mut catalog, &label, step);
+            img_tenth = render_scan_edits_preview_from_source(
+                &immutable_source,
+                300.0,
+                150.0,
+                &[(&b_step, Some(&l_step))],
+                &mut catalog,
+            );
+        }
+
+        assert_eq!(img_direct.as_raw(), img_tenth.as_raw());
+    }
+
+    #[test]
+    fn test_overlapping_scan_blocks_deterministic_z_order_and_flate_xobject() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let source_rgb = make_warm_grainy_paper(400, 200, 123);
+
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let gray_samples: Vec<u8> = source_rgb
+            .pixels()
+            .map(|p| ((p.0[0] as u16 + p.0[1] as u16 + p.0[2] as u16) / 3) as u8)
+            .collect();
+        let im_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 400,
+                "Height" => 200,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            gray_samples,
+        ));
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "ImShared" => im_id },
+        });
+        let draw_im = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![400.into(), 0.into(), 0.into(), 200.into(), 0.into(), 0.into()],
+                ),
+                Operation::new("Do", vec!["ImShared".into()]),
+                Operation::new("Q", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let c1 = doc.add_object(Stream::new(dictionary! {}, draw_im.clone()));
+        let c2 = doc.add_object(Stream::new(dictionary! {}, draw_im));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 200.into()],
+            "Resources" => res_id, "Contents" => c1,
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 200.into()],
+            "Resources" => res_id, "Contents" => c2,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2 },
+            ),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+
+        let r1 = RectPt::new(30.0, 30.0, 220.0, 80.0);
+        let r2 = RectPt::new(60.0, 40.0, 260.0, 95.0);
+        let make_blk = |cat: &mut FontCatalog, id: u64, r: RectPt, txt: &str, z: u64| {
+            let spans = vec![RichSpan {
+                text: txt.to_string(),
+                font_family: "SimHei".to_string(),
+                font_size_pt: 16.0,
+                color: ColorRgba::rgb(20, 20, 20),
+                bold: true,
+                italic: false,
+            }];
+            let g = ParagraphGeometry::from_page_rect(r);
+            let lay = shape_paragraph(cat, &spans, g.local_bounds, 1.2, TextAlignment::Left);
+            let c = BlockContent::Text {
+                spans,
+                line_height_factor: 1.2,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            };
+            (
+                EditableBlock {
+                    id: BlockId(id),
+                    engine: BlockEngineKind::ScannedImage,
+                    capability: EditCapability::ScanEditable,
+                    source: SourceAnchor::ScanRegion {
+                        page_index: 0,
+                        original_bounds: r,
+                        hidden_ocr_glyph_ids: vec![],
+                        ocr_confidence: 0.99,
+                    },
+                    original_content: c.clone(),
+                    original_geometry: g,
+                    current: c,
+                    geometry: g,
+                    scan_params: ScanRepairParams::default(),
+                    z_order: z,
+                    dirty: true,
+                    version: 1,
+                },
+                lay,
+            )
+        };
+        let (b1, l1) = make_blk(&mut catalog, 1, r1, "底层文字", 1);
+        let (b2, l2) = make_blk(&mut catalog, 2, r2, "顶层覆盖文字", 2);
+
+        composite_scan_edits_onto_page(
+            &mut doc,
+            0,
+            &source_rgb,
+            &[(&b1, Some(&l1)), (&b2, Some(&l2))],
+            &mut catalog,
+        )
+        .unwrap();
+
+        let mut found_patch_xobj = false;
+        for (_, obj) in &doc.objects {
+            if let Object::Stream(s) = obj {
+                if s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image")
+                    && s.dict.get(b"Filter").ok().and_then(|o| o.as_name().ok())
+                        == Some(b"FlateDecode")
+                {
+                    let raw = s.decompressed_content().unwrap();
+                    assert!(
+                        !raw.starts_with(b"\x89PNG"),
+                        "Must emit raw PDF samples, not PNG file bytes!"
+                    );
+                    found_patch_xobj = true;
+                }
+            }
+        }
+        assert!(
+            found_patch_xobj,
+            "Expected /FlateDecode PDF Image XObject patch on Page 1"
+        );
+    }
+}

@@ -1,7 +1,11 @@
+pub mod app;
+pub mod canvas;
 pub mod commands;
 pub mod floating_toolbar;
 pub mod ime;
 pub mod paragraph_editor;
+pub mod platform;
+pub mod samples;
 pub mod scheduler;
 pub mod theme;
 pub mod viewport;

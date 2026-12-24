@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/pdf-core",
+    "crates/pdf-desktop",
 ]
 
 [workspace.package]

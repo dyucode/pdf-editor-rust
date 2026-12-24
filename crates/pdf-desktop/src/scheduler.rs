@@ -1,0 +1,600 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use eframe::egui;
+use lopdf::Document;
+use pdf_core::content::interpreter::{extract_page_box_spec, interpret_page};
+use pdf_core::content::xobjects::resolve_page_object_id;
+use pdf_core::document::{
+    BlockContent, BlockEngineKind, BlockId, DocumentId, DocumentSession, EditCapability,
+    EditableBlock, RevisionId, RichSpan, ScanRepairParams, SourceAnchor, TextAlignment,
+};
+use pdf_core::export::materialize_revision;
+use pdf_core::geometry::{PageViewportTransform, ParagraphGeometry, RectPt, ScreenPoint};
+use pdf_core::rendering::{PageRenderer, RgbaBitmap, TileCoord};
+use pdf_core::scan::{sample_deep_ink_and_paper, OcrBackend, TractPaddleOcr};
+use pdf_core::typography::FontCatalog;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JobPriority {
+    P0ActiveEditCleanSurface = 0,
+    P1VisiblePageRender = 1,
+    P2PageOcrAndAnalysis = 2,
+    P3NeighborPrefetch = 3,
+    P4Thumbnail = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    CleanEditingSurface { block_id: BlockId, dpi_milli: u32 },
+    FullPageRender { dpi_milli: u32, original: bool },
+    TileRender { coord: TileCoord },
+    PageOcr,
+    RegionOcr { region_hash: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobKey {
+    pub doc_id: DocumentId,
+    pub revision: RevisionId,
+    pub page_index: u32,
+    pub generation: u64,
+    pub kind: JobKind,
+}
+
+pub enum WorkerRequest {
+    CleanEditingSurface {
+        session: DocumentSession,
+        block_id: BlockId,
+        dpi: f32,
+    },
+    FullPageRender {
+        session: DocumentSession,
+        dpi: f32,
+        original: bool,
+    },
+    TileRender {
+        session: DocumentSession,
+        coord: TileCoord,
+        tile_size_px: u32,
+    },
+    PageOcr {
+        session: DocumentSession,
+    },
+    RegionOcr {
+        session: DocumentSession,
+        region_page_rect: RectPt,
+        erase_only: bool,
+    },
+}
+
+pub struct ScheduledJob {
+    pub priority: JobPriority,
+    pub key: JobKey,
+    pub request: WorkerRequest,
+}
+
+pub enum WorkerResultPayload {
+    Bitmap(RgbaBitmap),
+    OcrBlocks(Vec<EditableBlock>),
+    RegionBlock {
+        block: EditableBlock,
+        erase_only: bool,
+    },
+    Error(String),
+}
+
+pub struct CompletedJob {
+    pub key: JobKey,
+    pub payload: WorkerResultPayload,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveViewIdentity {
+    pub doc_id: DocumentId,
+    pub revision: RevisionId,
+    pub min_generation: u64,
+}
+
+pub fn is_job_result_fresh(key: &JobKey, active: &ActiveViewIdentity) -> bool {
+    key.doc_id == active.doc_id
+        && key.revision == active.revision
+        && key.generation >= active.min_generation
+}
+
+const QUEUE_CAPS: [usize; 5] = [4, 16, 8, 12, 32];
+
+struct SharedQueues {
+    lanes: [VecDeque<ScheduledJob>; 5],
+    shutdown: bool,
+}
+
+impl Default for SharedQueues {
+    fn default() -> Self {
+        Self {
+            lanes: [
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+            ],
+            shutdown: false,
+        }
+    }
+}
+
+pub struct PriorityScheduler {
+    shared: Arc<(Mutex<SharedQueues>, Condvar)>,
+    rx: Receiver<CompletedJob>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl PriorityScheduler {
+    pub fn spawn(
+        egui_ctx: Option<egui::Context>,
+        models_dir: Option<PathBuf>,
+        extra_fonts_dir: Option<PathBuf>,
+    ) -> Self {
+        let shared = Arc::new((Mutex::new(SharedQueues::default()), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+
+        // Spawn 2 priority workers: worker 0 prioritizes interactive rendering (`P0/P1`),
+        // worker 1 handles full P0..P4 including pure-Rust offline OCR without blocking P0!
+        let mut workers = Vec::with_capacity(2);
+        for worker_idx in 0..2 {
+            let shared_cl = shared.clone();
+            let tx_cl = tx.clone();
+            let ctx_cl = egui_ctx.clone();
+            let models_cl = models_dir.clone();
+            let fonts_cl = extra_fonts_dir.clone();
+            let allow_ocr = worker_idx == 1;
+            let handle = thread::Builder::new()
+                .name(format!("pdf-worker-{worker_idx}"))
+                .spawn(move || {
+                    worker_loop(shared_cl, tx_cl, ctx_cl, models_cl, fonts_cl, allow_ocr);
+                })
+                .expect("spawn pdf-worker thread");
+            workers.push(handle);
+        }
+
+        Self {
+            shared,
+            rx,
+            workers,
+        }
+    }
+
+    pub fn enqueue(&self, job: ScheduledJob) {
+        let lane_idx = job.priority as usize;
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap();
+        let lane = &mut guard.lanes[lane_idx];
+
+        // Coalesce identical job keys or superseded clean-surface / full-page renders
+        lane.retain(|existing| {
+            !(existing.key.doc_id == job.key.doc_id
+                && existing.key.page_index == job.key.page_index
+                && existing.key.kind == job.key.kind)
+        });
+
+        while lane.len() >= QUEUE_CAPS[lane_idx] {
+            lane.pop_front();
+        }
+        lane.push_back(job);
+        cv.notify_all();
+    }
+
+    pub fn prune_stale(&self, active: ActiveViewIdentity) {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap();
+        for lane in &mut guard.lanes {
+            lane.retain(|j| is_job_result_fresh(&j.key, &active));
+        }
+    }
+
+    pub fn drain_fresh_results(&self, active: ActiveViewIdentity) -> Vec<CompletedJob> {
+        let mut fresh = Vec::new();
+        while let Ok(done) = self.rx.try_recv() {
+            if is_job_result_fresh(&done.key, &active) {
+                fresh.push(done);
+            }
+        }
+        fresh
+    }
+}
+
+impl Drop for PriorityScheduler {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut guard = lock.lock().unwrap();
+            guard.shutdown = true;
+            for lane in &mut guard.lanes {
+                lane.clear();
+            }
+            cv.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn pop_next_job(queues: &mut SharedQueues, allow_ocr: bool) -> Option<ScheduledJob> {
+    for lane in &mut queues.lanes {
+        if let Some(pos) = lane.iter().position(|j| {
+            allow_ocr || !matches!(j.key.kind, JobKind::PageOcr | JobKind::RegionOcr { .. })
+        }) {
+            return lane.remove(pos);
+        }
+    }
+    None
+}
+
+fn worker_loop(
+    shared: Arc<(Mutex<SharedQueues>, Condvar)>,
+    tx: Sender<CompletedJob>,
+    egui_ctx: Option<egui::Context>,
+    models_dir: Option<PathBuf>,
+    extra_fonts_dir: Option<PathBuf>,
+    allow_ocr: bool,
+) {
+    let mut catalog = FontCatalog::load_essential_system_fonts(extra_fonts_dir.as_deref());
+    let mut ocr_engine: Option<TractPaddleOcr> = None;
+    let mut ocr_attempted = false;
+
+    loop {
+        let job = {
+            let (lock, cv) = &*shared;
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if let Some(j) = pop_next_job(&mut guard, allow_ocr) {
+                    break j;
+                }
+                guard = cv.wait(guard).unwrap();
+            }
+        };
+
+        let payload = execute_job(
+            &job,
+            &mut catalog,
+            &mut ocr_engine,
+            &mut ocr_attempted,
+            models_dir.as_deref(),
+        );
+
+        let _ = tx.send(CompletedJob {
+            key: job.key,
+            payload,
+        });
+        if let Some(ctx) = &egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn effective_pdf_bytes_for_page(
+    session: &DocumentSession,
+    rev: RevisionId,
+    page_index: u32,
+    catalog: &mut FontCatalog,
+) -> pdf_core::Result<Vec<u8>> {
+    if session
+        .resolved_dirty_blocks_at_revision(rev, page_index)
+        .is_empty()
+    {
+        Ok(session.source_bytes.to_vec())
+    } else {
+        materialize_revision(session, rev, catalog, None)
+    }
+}
+
+fn page_dimensions_from_bytes(pdf_bytes: &[u8], page_index: u32) -> (f64, f64) {
+    if let Ok(doc) = Document::load_mem(pdf_bytes) {
+        if let Ok(pid) = resolve_page_object_id(&doc, page_index) {
+            let spec = extract_page_box_spec(&doc, pid);
+            let vp = PageViewportTransform {
+                spec,
+                page_origin_screen: ScreenPoint::new(0.0, 0.0),
+                zoom: 1.0,
+                pixels_per_point: 1.0,
+            };
+            return vp.page_dimensions_pt();
+        }
+    }
+    (595.0, 842.0)
+}
+
+fn execute_job(
+    job: &ScheduledJob,
+    catalog: &mut FontCatalog,
+    ocr_engine: &mut Option<TractPaddleOcr>,
+    ocr_attempted: &mut bool,
+    models_dir: Option<&std::path::Path>,
+) -> WorkerResultPayload {
+    let key = job.key;
+    match &job.request {
+        WorkerRequest::CleanEditingSurface {
+            session,
+            block_id,
+            dpi,
+        } => {
+            // For scanned image blocks, materialize temporary deletion of `block_id` so Telea inpainting
+            // produces the exact grain-matched clean background surface!
+            let is_scan = session
+                .block_at_revision(key.revision, *block_id)
+                .is_some_and(|b| b.engine == BlockEngineKind::ScannedImage);
+            let res = if is_scan {
+                let mut temp = session.clone();
+                temp.delete_block(*block_id);
+                let rev = temp.current_revision();
+                materialize_revision(&temp, rev, catalog, None)
+                    .and_then(|bytes| PageRenderer::render_full_page_pdf_bytes(&bytes, key.page_index, *dpi))
+            } else {
+                PageRenderer::render_clean_editing_surface(
+                    session,
+                    key.revision,
+                    key.page_index,
+                    *block_id,
+                    *dpi,
+                    catalog,
+                )
+            };
+            match res {
+                Ok(bmp) => WorkerResultPayload::Bitmap(bmp),
+                Err(e) => WorkerResultPayload::Error(e.to_string()),
+            }
+        }
+        WorkerRequest::FullPageRender {
+            session,
+            dpi,
+            original,
+        } => {
+            let bytes_res = if *original {
+                Ok(session.source_bytes.to_vec())
+            } else {
+                effective_pdf_bytes_for_page(session, key.revision, key.page_index, catalog)
+            };
+            match bytes_res.and_then(|b| PageRenderer::render_full_page_pdf_bytes(&b, key.page_index, *dpi)) {
+                Ok(bmp) => WorkerResultPayload::Bitmap(bmp),
+                Err(e) => WorkerResultPayload::Error(e.to_string()),
+            }
+        }
+        WorkerRequest::TileRender {
+            session,
+            coord,
+            tile_size_px,
+        } => {
+            let bytes_res =
+                effective_pdf_bytes_for_page(session, key.revision, key.page_index, catalog);
+            match bytes_res.and_then(|b| {
+                PageRenderer::render_tile_pdf_bytes(&b, key.page_index, *coord, *tile_size_px)
+            }) {
+                Ok(bmp) => WorkerResultPayload::Bitmap(bmp),
+                Err(e) => WorkerResultPayload::Error(e.to_string()),
+            }
+        }
+        WorkerRequest::PageOcr { session } => {
+            ensure_ocr_loaded(ocr_engine, ocr_attempted, models_dir);
+            let Some(ocr) = ocr_engine.as_ref() else {
+                return WorkerResultPayload::OcrBlocks(Vec::new());
+            };
+            let Ok(bmp) =
+                PageRenderer::render_full_page_pdf_bytes(&session.source_bytes, key.page_index, 180.0)
+            else {
+                return WorkerResultPayload::OcrBlocks(Vec::new());
+            };
+            let rgb = bmp.to_rgb_image();
+            let (pw_pt, ph_pt) = page_dimensions_from_bytes(&session.source_bytes, key.page_index);
+            let sx = pw_pt / rgb.width().max(1) as f64;
+            let sy = ph_pt / rgb.height().max(1) as f64;
+
+            // Collect any hidden Tr=3 glyphs on this page so scan blocks pair & clean them on edit
+            let hidden_glyphs = Document::load_mem(&session.source_bytes)
+                .ok()
+                .and_then(|doc| interpret_page(&doc, key.page_index).ok())
+                .map(|ip| {
+                    ip.glyphs
+                        .into_iter()
+                        .filter(|g| g.is_invisible_ocr())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            let Ok((boxes, _)) = ocr.detect_and_recognize(&rgb) else {
+                return WorkerResultPayload::OcrBlocks(Vec::new());
+            };
+
+            let mut out_blocks = Vec::with_capacity(boxes.len());
+            for (idx, ob) in boxes.into_iter().enumerate() {
+                let rect_pt = RectPt::new(
+                    ob.pixel_rect.x0 * sx,
+                    ob.pixel_rect.y0 * sy,
+                    ob.pixel_rect.x1 * sx,
+                    ob.pixel_rect.y1 * sy,
+                );
+                if rect_pt.width() < 6.0 || rect_pt.height() < 5.0 {
+                    continue;
+                }
+
+                // Avoid duplicating native visible vector blocks that already cover this exact region
+                let overlaps_native = session
+                    .blocks_at_revision(key.revision, key.page_index)
+                    .into_iter()
+                    .any(|b| {
+                        b.engine == BlockEngineKind::NativeVector
+                            && b.geometry.page_bounds().intersects(&rect_pt)
+                    });
+                if overlaps_native {
+                    continue;
+                }
+
+                let ix0 = (ob.pixel_rect.x0.floor().max(0.0) as u32).min(rgb.width() - 1);
+                let iy0 = (ob.pixel_rect.y0.floor().max(0.0) as u32).min(rgb.height() - 1);
+                let ix1 = (ob.pixel_rect.x1.ceil() as u32).clamp(ix0 + 1, rgb.width());
+                let iy1 = (ob.pixel_rect.y1.ceil() as u32).clamp(iy0 + 1, rgb.height());
+                let crop = image::GenericImageView::view(&rgb, ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
+                let sample = sample_deep_ink_and_paper(&crop);
+
+                let paired_hidden: Vec<u64> = hidden_glyphs
+                    .iter()
+                    .filter(|g| g.page_quad.bounding_rect().intersects(&rect_pt))
+                    .map(|g| g.glyph_uid)
+                    .collect();
+
+                let est_fs = (rect_pt.height() * 0.76).clamp(8.0, 42.0);
+                let geom = ParagraphGeometry::from_page_rect(rect_pt);
+                let content = BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: ob.text,
+                        font_family: "SimSun".to_string(),
+                        font_size_pt: (est_fs * 2.0).round() * 0.5,
+                        color: sample.ink_color,
+                        bold: sample.is_bold,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.28,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                };
+                out_blocks.push(EditableBlock {
+                    id: BlockId(10_000 + idx as u64),
+                    engine: BlockEngineKind::ScannedImage,
+                    capability: EditCapability::ScanEditable,
+                    source: SourceAnchor::ScanRegion {
+                        page_index: key.page_index,
+                        original_bounds: rect_pt,
+                        hidden_ocr_glyph_ids: paired_hidden,
+                        ocr_confidence: ob.confidence,
+                    },
+                    original_content: content.clone(),
+                    original_geometry: geom,
+                    current: content,
+                    geometry: geom,
+                    scan_params: ScanRepairParams::default(),
+                    z_order: 100 + idx as u64,
+                    dirty: false,
+                    version: 0,
+                });
+            }
+
+            WorkerResultPayload::OcrBlocks(out_blocks)
+        }
+        WorkerRequest::RegionOcr {
+            session,
+            region_page_rect,
+            erase_only,
+        } => {
+            ensure_ocr_loaded(ocr_engine, ocr_attempted, models_dir);
+            let Ok(bmp) = PageRenderer::render_full_page_pdf_bytes(
+                &session.source_bytes,
+                key.page_index,
+                200.0,
+            ) else {
+                return WorkerResultPayload::Error("无法渲染当前页面用于区域修复".into());
+            };
+            let rgb = bmp.to_rgb_image();
+            let (pw_pt, ph_pt) = page_dimensions_from_bytes(&session.source_bytes, key.page_index);
+            let sx = rgb.width() as f64 / pw_pt.max(1.0);
+            let sy = rgb.height() as f64 / ph_pt.max(1.0);
+
+            let ix0 = ((region_page_rect.x0 * sx).floor().max(0.0) as u32).min(rgb.width() - 1);
+            let iy0 = ((region_page_rect.y0 * sy).floor().max(0.0) as u32).min(rgb.height() - 1);
+            let ix1 = ((region_page_rect.x1 * sx).ceil() as u32).clamp(ix0 + 1, rgb.width());
+            let iy1 = ((region_page_rect.y1 * sy).ceil() as u32).clamp(iy0 + 1, rgb.height());
+            let crop = image::GenericImageView::view(&rgb, ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
+            let sample = sample_deep_ink_and_paper(&crop);
+
+            let (recognized_text, conf) = if *erase_only {
+                (String::new(), 1.0)
+            } else if let Some(ocr) = ocr_engine.as_ref() {
+                if crop.height() > 68 {
+                    match ocr.detect_and_recognize(&crop) {
+                        Ok((lines, _)) if !lines.is_empty() => {
+                            let avg_c =
+                                lines.iter().map(|l| l.confidence).sum::<f32>() / lines.len() as f32;
+                            let joined = lines
+                                .into_iter()
+                                .map(|l| l.text)
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            (joined, avg_c)
+                        }
+                        _ => ocr.recognize_line_crop(&crop).unwrap_or((String::new(), 0.9)),
+                    }
+                } else {
+                    ocr.recognize_line_crop(&crop).unwrap_or((String::new(), 0.9))
+                }
+            } else {
+                (String::new(), 1.0)
+            };
+
+            let est_fs = (region_page_rect.height().min(28.0) * 0.72).clamp(9.0, 32.0);
+            let geom = ParagraphGeometry::from_page_rect(*region_page_rect);
+            let content = if *erase_only {
+                BlockContent::Deleted
+            } else {
+                BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: recognized_text,
+                        font_family: "SimSun".to_string(),
+                        font_size_pt: (est_fs * 2.0).round() * 0.5,
+                        color: sample.ink_color,
+                        bold: sample.is_bold,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.3,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                }
+            };
+
+            let blk = EditableBlock {
+                id: BlockId(0),
+                engine: BlockEngineKind::ScannedImage,
+                capability: EditCapability::ScanEditable,
+                source: SourceAnchor::ScanRegion {
+                    page_index: key.page_index,
+                    original_bounds: *region_page_rect,
+                    hidden_ocr_glyph_ids: Vec::new(),
+                    ocr_confidence: conf,
+                },
+                original_content: content.clone(),
+                original_geometry: geom,
+                current: content,
+                geometry: geom,
+                scan_params: ScanRepairParams::default(),
+                z_order: 0,
+                dirty: true,
+                version: 1,
+            };
+            WorkerResultPayload::RegionBlock {
+                block: blk,
+                erase_only: *erase_only,
+            }
+        }
+    }
+}
+
+fn ensure_ocr_loaded(
+    ocr_engine: &mut Option<TractPaddleOcr>,
+    ocr_attempted: &mut bool,
+    models_dir: Option<&std::path::Path>,
+) {
+    if *ocr_attempted {
+        return;
+    }
+    *ocr_attempted = true;
+    if let Some(dir) = models_dir {
+        if let Ok(engine) = TractPaddleOcr::from_model_dir(dir) {
+            *ocr_engine = Some(engine);
+        }
+    }
+}

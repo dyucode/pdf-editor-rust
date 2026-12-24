@@ -1,0 +1,12 @@
+[package]
+name = "pdf-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lopdf = "0.48"
+pdf-core = { path = "../pdf-core" }
+unicode-segmentation = "1.12"

@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cosmic-text = "0.19"
+flate2 = "1.1"
 lopdf = "0.48"
+sha2 = "0.11"
+subsetter = "0.2"
 thiserror = "2.0"
+ttf-parser = "0.25"
+unicode-segmentation = "1.12"

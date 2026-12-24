@@ -1,6 +1,7 @@
 pub mod content;
 pub mod document;
 pub mod geometry;
+pub mod typography;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PdfCoreError {

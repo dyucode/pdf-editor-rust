@@ -1670,17 +1670,110 @@ mod tests {
             bmp_rep.pixels[idx_bot]
         );
 
-        // 3. R2-B1 & R2-M5: Large scan paragraph triggering raster budget reduction MUST preserve physical
-        // glyph coordinates in the composited PDF (NOT shrink text toward top-left!), and extreme dimensions obey 16 MiB cap!
+        // 2b. R2-B3 (text-bearing repeated stream CoW): `/Contents [s_label, s_shift_lbl, s_label]`
+        // Editing the SECOND occurrence of `s_label` MUST leave the FIRST occurrence untouched!
+        let mut rep_txt_doc = Document::with_version("1.7");
+        let rt_pages = rep_txt_doc.new_object_id();
+        let f_rt = rep_txt_doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let res_rt = rep_txt_doc.add_object(dictionary! { "Font" => dictionary! { "F1" => f_rt } });
+        let s_label = rep_txt_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![80.into(), 720.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("RepeatedLabel")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let s_shift_lbl = rep_txt_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![Operation::new(
+                    "cm",
+                    vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), (-250).into()],
+                )],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let p_rt = rep_txt_doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => rt_pages,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_rt,
+            "Contents" => vec![s_label.into(), s_shift_lbl.into(), s_label.into()],
+        });
+        rep_txt_doc.objects.insert(
+            rt_pages,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p_rt.into()], "Count" => 1 }),
+        );
+        let cat_rt = rep_txt_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => rt_pages });
+        rep_txt_doc.trailer.set("Root", cat_rt);
+        let mut raw_rt = Vec::new();
+        rep_txt_doc.save_to(&mut raw_rt).unwrap();
+
+        let (mut sess_rt, _, _) =
+            open_pdf_session(DocumentId(504), raw_rt, None, LayoutGranularity::Paragraph).unwrap();
+        let blks_rt = sess_rt.blocks_on_page(0);
+        assert_eq!(
+            blks_rt.len(),
+            2,
+            "R2-B3 failure: expected 2 independent blocks for repeated text-bearing stream!"
+        );
+        let second_bid = blks_rt[1].id;
+        let second_geom = blks_rt[1].geometry;
+        sess_rt.commit_block_edit(
+            second_bid,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "SecondCopyEdited".to_string(),
+                    font_family: "Arial".to_string(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            second_geom,
+            None,
+        );
+        let out_rt =
+            materialize_revision(&sess_rt, sess_rt.current_revision(), &mut catalog, None)
+                .unwrap();
+        let rt_reloaded = Document::load_mem(&out_rt).unwrap();
+        let rt_ip = interpret_page(&rt_reloaded, 0).unwrap();
+        let rt_text: String = rt_ip.glyphs.iter().map(|g| g.unicode.as_str()).collect();
+        assert!(
+            rt_text.contains("RepeatedLabel") && rt_text.contains("SecondCopyEdited"),
+            "R2-B3 failure: editing 2nd occurrence of repeated text stream corrupted 1st occurrence! text={rt_text}"
+        );
+
+        // 3. R2-B1, R2-M5 & R3-M2: Genuine 216-DPI (`2700 x 4200` on `900 x 1400 pt`) scan paragraph
+        // demonstrably triggers raster budget downscaling (`pixels_per_point < 3.0`), yet MUST preserve
+        // physical glyph coordinates in the composited PDF!
         let mut big_scan = Document::with_version("1.7");
         let bs_pages = big_scan.new_object_id();
+        let mut flate_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut flate_enc, &vec![250u8; 2700 * 4200]).unwrap();
+        let compressed_gray = flate_enc.finish().unwrap();
         let bs_im = big_scan.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image",
-                "Width" => 900, "Height" => 1400,
-                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+                "Width" => 2700, "Height" => 4200,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
             },
-            vec![250u8; 900 * 1400 * 3],
+            compressed_gray,
         ));
         let bs_res = big_scan.add_object(dictionary! { "XObject" => dictionary! { "ImBig" => bs_im } });
         let bs_c = big_scan.add_object(Stream::new(
@@ -1710,12 +1803,42 @@ mod tests {
         let mut raw_bs = Vec::new();
         big_scan.save_to(&mut raw_bs).unwrap();
 
-        // Paragraph box spans y = 100..1300 (height = 1200 pt, width = 800 pt), with 30 blank lines then dark ink at bottom (~y = 950..1150 pt)!
-        // At 216 DPI (`3 px/pt`), unbudgeted bitmap would be `2400 x 3600 = 8.64M px > 4M px`, forcing `clamp_paragraph_raster_dpi`!
+        // Paragraph box spans y = 100..1300 (height = 1200 pt, width = 800 pt), with 28 blank lines then dark ink at bottom (~y = 1007 pt)!
+        // At 216 DPI (`3.0 px/pt`), unbudgeted bitmap would be `2400 x 3600 = 8.64M px > 4.19M px`,
+        // forcing `clamp_paragraph_raster_dpi` to reduce `pixels_per_point` below `2.2`!
         let big_rect = RectPt::new(50.0, 100.0, 850.0, 1300.0);
         let big_geom = ParagraphGeometry::from_page_rect(big_rect);
         let mut bottom_heavy_txt = "\n".repeat(28);
         bottom_heavy_txt.push_str("底部物理位置保持不缩小验证██████████");
+        let bs_spans = vec![RichSpan {
+            text: bottom_heavy_txt.clone(),
+            font_family: "SimHei".to_string(),
+            font_size_pt: 24.0,
+            color: ColorRgba::rgb(10, 10, 10),
+            bold: true,
+            italic: false,
+        }];
+        let bs_probe_lay = crate::typography::shape_paragraph(
+            &mut catalog,
+            &bs_spans,
+            big_geom.local_bounds,
+            1.35,
+            TextAlignment::Left,
+        );
+        let bs_probe_raster = crate::scan::rasterize_layout_with_scale(
+            &mut catalog,
+            &bs_probe_lay,
+            216.0,
+            0.0,
+            1,
+            crate::scan::MAX_PARAGRAPH_TEXTURE_SIDE,
+        );
+        assert!(
+            bs_probe_raster.pixels_per_point < 2.2,
+            "R3-M2 precondition failure: expected budget downscaling (< 2.2 px/pt vs 3.0 requested), got {}",
+            bs_probe_raster.pixels_per_point
+        );
+
         let sess_bs = DocumentSession::new(
             DocumentId(503),
             raw_bs,
@@ -1732,14 +1855,7 @@ mod tests {
                 original_content: BlockContent::Deleted,
                 original_geometry: big_geom,
                 current: BlockContent::Text {
-                    spans: vec![RichSpan {
-                        text: bottom_heavy_txt,
-                        font_family: "SimHei".to_string(),
-                        font_size_pt: 24.0,
-                        color: ColorRgba::rgb(10, 10, 10),
-                        bold: true,
-                        italic: false,
-                    }],
+                    spans: bs_spans,
                     line_height_factor: 1.35,
                     alignment: TextAlignment::Left,
                     auto_shrink: false,
@@ -1758,7 +1874,7 @@ mod tests {
             materialize_revision(&sess_bs, sess_bs.current_revision(), &mut catalog, None).unwrap();
         let bmp_bs = PageRenderer::render_full_page_pdf_bytes(&out_bs, 0, 72.0).unwrap();
         // 28 newlines * (24 * 1.35 = 32.4 pt) = 907 pt local -> page y = 100 + 907 = ~1007 pt!
-        // If R2-B1 bug shrinks by ~0.68x, ink lands up around page y ~ 710 pt instead of 980..1060 pt!
+        // Without bilinear scaling by `src_scale`, ink would shrink up around page y ~ 710 pt instead of 975..1075 pt!
         let mut dark_at_intended_bottom = 0usize;
         for y in 975..1075 {
             for x in 50..500 {
@@ -1771,6 +1887,22 @@ mod tests {
         assert!(
             dark_at_intended_bottom > 30,
             "R2-B1 failure: budget-clamped scan paragraph shrunk physically instead of landing at y=975..1075! dark_px={dark_at_intended_bottom}"
+        );
+
+        // R3-U2: Small reported device cap (< 64) MUST be respected without raising to 64!
+        let tiny_cap = crate::scan::rasterize_layout_with_scale(
+            &mut catalog,
+            &bs_probe_lay,
+            72.0,
+            0.0,
+            1,
+            32,
+        );
+        assert!(
+            tiny_cap.image.width() <= 32 && tiny_cap.image.height() <= 32,
+            "R3-U2 failure: reported max_side=32 was raised to {}x{}!",
+            tiny_cap.image.width(),
+            tiny_cap.image.height()
         );
 
         // R2-M5 extreme 300,000 x 300,000 pt box check

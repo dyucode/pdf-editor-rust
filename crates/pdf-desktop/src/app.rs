@@ -166,6 +166,7 @@ pub struct PdfEditorApp {
 
     pub viewport: ViewportState,
     pub last_canvas_size: egui::Vec2,
+    pub last_pixels_per_point: f32,
     pub compare_toggle_latched: bool,
     pub editor: ParagraphEditingSession,
     pub canvas_state: CanvasUiState,
@@ -238,6 +239,7 @@ impl PdfEditorApp {
             page_specs: Vec::new(),
             viewport: ViewportState::default(),
             last_canvas_size: egui::vec2(1160.0, 800.0),
+            last_pixels_per_point: 1.25,
             compare_toggle_latched: false,
             editor: ParagraphEditingSession::default(),
             canvas_state: CanvasUiState::default(),
@@ -571,7 +573,7 @@ impl PdfEditorApp {
             return;
         }
         if let Some((existing, _)) = &self.active_clean_surface {
-            let target_dpi = self.current_dpi_bucket(1.25);
+            let target_dpi = self.current_dpi_bucket(self.last_pixels_per_point);
             if self.editor.active_block == Some(block_id)
                 && existing.block_id == block_id
                 && existing.revision == revision
@@ -684,7 +686,7 @@ impl PdfEditorApp {
         tex: egui::TextureHandle,
     ) {
         let expected_hash = self.expected_scan_params_hash_for_block(block_id);
-        let dpi_milli = self.current_dpi_bucket(1.25);
+        let dpi_milli = self.current_dpi_bucket(self.last_pixels_per_point);
         self.store_clean_surface_texture_checked(block_id, revision, dpi_milli, expected_hash, tex);
     }
 
@@ -780,7 +782,7 @@ impl PdfEditorApp {
         }
         let rev = sess.current_revision();
         let page = self.current_page;
-        let dpi_milli = self.current_dpi_bucket(1.25);
+        let dpi_milli = self.current_dpi_bucket(self.last_pixels_per_point);
 
         if self.requested_page_renders.insert((page, rev, dpi_milli)) {
             self.enqueue_scheduled_job(ScheduledJob {
@@ -861,6 +863,40 @@ impl PdfEditorApp {
         );
     }
 
+    pub fn compute_clean_surface_scan_hash(
+        &self,
+        block_id: BlockId,
+        scan_params_override: Option<ScanRepairParams>,
+    ) -> (Option<ScanRepairParams>, u64) {
+        let is_scan_block = if self.editor.active_block == Some(block_id) {
+            self.editor.engine == BlockEngineKind::ScannedImage
+        } else {
+            self.session
+                .as_ref()
+                .and_then(|s| s.block(block_id))
+                .is_some_and(|b| b.engine == BlockEngineKind::ScannedImage)
+        };
+        let effective_scan_params = if is_scan_block {
+            scan_params_override.or_else(|| {
+                if self.editor.active_block == Some(block_id) {
+                    Some(self.editor.draft_scan_params)
+                } else {
+                    self.session
+                        .as_ref()
+                        .and_then(|s| s.block(block_id))
+                        .map(|b| b.scan_params)
+                }
+            })
+        } else {
+            None
+        };
+        let hash = effective_scan_params
+            .as_ref()
+            .map(hash_scan_repair_params)
+            .unwrap_or(0);
+        (effective_scan_params, hash)
+    }
+
     fn request_clean_surface_with_params(
         &mut self,
         block_id: BlockId,
@@ -875,23 +911,9 @@ impl PdfEditorApp {
         let rev = sess.current_revision();
         let dpi_milli = self.current_dpi_bucket(ppp);
 
-        let effective_scan_params = scan_params_override.or_else(|| {
-            if self.editor.active_block == Some(block_id) {
-                if self.editor.engine == BlockEngineKind::ScannedImage {
-                    Some(self.editor.draft_scan_params)
-                } else {
-                    None
-                }
-            } else {
-                sess.block(block_id)
-                    .filter(|b| b.engine == BlockEngineKind::ScannedImage)
-                    .map(|b| b.scan_params)
-            }
-        });
-        let scan_params_hash = effective_scan_params
-            .as_ref()
-            .map(hash_scan_repair_params)
-            .unwrap_or(0);
+        // R3-M1: Only ScannedImage blocks carry a non-zero `scan_params_hash`; NativeVector blocks ALWAYS hash to 0!
+        let (effective_scan_params, scan_params_hash) =
+            self.compute_clean_surface_scan_hash(block_id, scan_params_override);
 
         if !is_hover_prewarm {
             if self.active_clean_surface.as_ref().is_some_and(|(id, _)| {
@@ -972,7 +994,7 @@ impl PdfEditorApp {
         if !self.requested_originals.insert(page) {
             return;
         }
-        let raw_dpi = (72.0 * self.viewport.zoom * 1.25).clamp(72.0, 288.0);
+        let raw_dpi = (72.0 * self.viewport.zoom * self.last_pixels_per_point as f64).clamp(72.0, 288.0);
         let stepped = ((raw_dpi / 24.0).round() * 24.0).clamp(72.0, 288.0);
         let dpi_milli = self.safe_dpi_milli_for_page(page, stepped, 28 * 1024 * 1024);
         self.enqueue_scheduled_job(ScheduledJob {
@@ -1357,8 +1379,15 @@ impl PdfEditorApp {
                     .is_some();
                 if exists {
                     let ep = self.editor.page_index;
-                    let params = Some(self.editor.draft_scan_params);
-                    self.request_clean_surface_with_params(aid, ep, false, 1.25, params);
+                    let params = (self.editor.engine == BlockEngineKind::ScannedImage)
+                        .then_some(self.editor.draft_scan_params);
+                    self.request_clean_surface_with_params(
+                        aid,
+                        ep,
+                        false,
+                        self.last_pixels_per_point,
+                        params,
+                    );
                 } else {
                     self.editor.cancel_draft();
                 }
@@ -1534,12 +1563,19 @@ impl PdfEditorApp {
         let page = self.current_page;
         let extra_fonts = self.assets.fonts_dir.clone();
         let tx = self.png_tx.clone();
+        struct InflightCounterGuard(Arc<AtomicUsize>);
+        impl Drop for InflightCounterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let inflight = self.inflight_png_exports.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
         let ctx_cl = ctx.clone();
         self.status_banner = Some("正在后台渲染并原子导出高清 PNG 图片…".into());
 
         thread::spawn(move || {
+            let _guard = InflightCounterGuard(inflight);
             let mut worker_cat =
                 FontCatalog::load_essential_system_fonts(extra_fonts.as_deref());
             let res = PageRenderer::export_page_png_bytes(
@@ -1551,7 +1587,6 @@ impl PdfEditorApp {
             )
             .and_then(|png| atomic_write_bytes_to_path(&dest, &png))
             .map_err(|e| e.to_string());
-            inflight.fetch_sub(1, Ordering::SeqCst);
             let _ = tx.send(AsyncPngExportMessage::Completed {
                 path: dest,
                 result: res,
@@ -1572,7 +1607,7 @@ impl PdfEditorApp {
                         bid,
                         self.editor.page_index,
                         false,
-                        1.25,
+                        self.last_pixels_per_point,
                         Some(self.editor.draft_scan_params),
                     );
                 }
@@ -1596,7 +1631,7 @@ impl PdfEditorApp {
                         bid,
                         self.editor.page_index,
                         false,
-                        1.25,
+                        self.last_pixels_per_point,
                         Some(self.editor.draft_scan_params),
                     );
                 }
@@ -1608,7 +1643,7 @@ impl PdfEditorApp {
         }
     }
 
-    fn render_top_command_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_top_command_bar(&mut self, ui: &mut egui::Ui, enabled: bool) {
         let ctx = ui.ctx().clone();
         let top_frame = egui::Frame::NONE
             .fill(self.tokens.app_chrome)
@@ -1619,6 +1654,7 @@ impl PdfEditorApp {
             .exact_size(48.0)
             .frame(top_frame)
             .show(ui, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
                 ui.horizontal_centered(|ui| {
                     if ui
                         .button("打开")
@@ -1795,10 +1831,11 @@ impl PdfEditorApp {
                         }
                     });
                 });
+                });
             });
     }
 
-    fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui, enabled: bool) {
         let bar_frame = egui::Frame::NONE
             .fill(self.tokens.app_chrome)
             .inner_margin(egui::Margin::symmetric(14, 5))
@@ -1808,6 +1845,7 @@ impl PdfEditorApp {
             .exact_size(38.0)
             .frame(bar_frame)
             .show(ui, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
                 ui.spacing_mut().interact_size = egui::vec2(28.0, 26.0);
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                 ui.horizontal_centered(|ui| {
@@ -1869,15 +1907,22 @@ impl PdfEditorApp {
                         let banner_budget_chars =
                             (((ui.available_width() - reserved_right_px) / 13.0).floor() as usize)
                                 .min(56);
+                        let is_warn = msg.contains('⚠') || msg.contains("失败");
+                        let col = if is_warn {
+                            self.tokens.scan_accent
+                        } else {
+                            self.tokens.accent_text
+                        };
+                        ui.separator();
                         if banner_budget_chars >= 6 {
-                            ui.separator();
                             let short_msg = ellipsize_chars(msg, banner_budget_chars);
-                            ui.label(
-                                egui::RichText::new(short_msg)
-                                    .size(12.0)
-                                    .color(self.tokens.accent_text),
-                            )
-                            .on_hover_text(msg);
+                            ui.label(egui::RichText::new(short_msg).size(12.0).color(col))
+                                .on_hover_text(msg);
+                        } else {
+                            // R3-U3: Preserve compact hoverable warning indicator even on narrow windows!
+                            let badge = if is_warn { "⚠ 提示" } else { "● 提示" };
+                            ui.label(egui::RichText::new(badge).size(12.0).strong().color(col))
+                                .on_hover_text(msg);
                         }
                     }
 
@@ -1925,10 +1970,11 @@ impl PdfEditorApp {
                         });
                     }
                 });
+                });
             });
     }
 
-    fn render_thumbnail_rail(&mut self, ui: &mut egui::Ui) {
+    fn render_thumbnail_rail(&mut self, ui: &mut egui::Ui, enabled: bool) {
         let Some(rev) = self.session.as_ref().map(|s| s.current_revision()) else {
             return;
         };
@@ -1945,6 +1991,7 @@ impl PdfEditorApp {
             .size_range(128.0..=180.0)
             .frame(rail_frame)
             .show(ui, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("页面  {}", self.page_count))
@@ -2042,6 +2089,7 @@ impl PdfEditorApp {
                         });
                         ui.add_space(8.0);
                     }
+                });
                 });
             });
 
@@ -2616,11 +2664,9 @@ impl PdfEditorApp {
                 });
         }
     }
-}
-
-impl eframe::App for PdfEditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub fn render_workspace_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.last_pixels_per_point = ctx.pixels_per_point().clamp(0.5, 4.0);
         self.poll_worker_results(&ctx);
 
         if self.theme_pref == ThemePreference::System {
@@ -2668,11 +2714,11 @@ impl eframe::App for PdfEditorApp {
             }
         }
 
-        ui.add_enabled_ui(!modal_open, |ui| {
-            self.render_top_command_bar(ui);
-            self.render_bottom_status_bar(ui);
-            self.render_thumbnail_rail(ui);
-        });
+        // R3-B1: Keep all four top/bottom/left/central panels directly on the root `ui` so `CentralPanel`
+        // ALWAYS receives the full remaining viewport height; disable panel contents internally during modals!
+        self.render_top_command_bar(ui, !modal_open);
+        self.render_bottom_status_bar(ui, !modal_open);
+        self.render_thumbnail_rail(ui, !modal_open);
 
         let central_frame = egui::Frame::NONE.fill(self.tokens.canvas_backdrop);
         egui::CentralPanel::default()
@@ -2840,6 +2886,12 @@ impl eframe::App for PdfEditorApp {
             });
 
         self.render_modals_and_drop_overlay(&ctx);
+    }
+}
+
+impl eframe::App for PdfEditorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_workspace_ui(ui);
     }
 }
 
@@ -3863,7 +3915,93 @@ mod tests {
     }
 
     fn self_render_modals_only_or_full_ui(app: &mut PdfEditorApp, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        app.render_modals_and_drop_overlay(&ctx);
+        app.render_workspace_ui(ui);
+    }
+
+    #[test]
+    fn test_r3_full_production_panel_layout_and_native_revision_clean_surface() {
+        let mut app = PdfEditorApp::new_headless();
+        let ctx = egui::Context::default();
+
+        let make_raw_input = |w: f32, h: f32| -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+                ..Default::default()
+            }
+        };
+
+        // 1. Welcome screen render pass at 1360x900
+        let _ = ctx.run_ui(make_raw_input(1360.0, 900.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+
+        // 2. Open electronic PDF and verify CentralPanel receives real non-collapsed height at 1360x900 & 900x620!
+        let elec = crate::samples::generate_electronic_contract_sample(&mut app.catalog);
+        app.open_pdf_bytes("LayoutVerify.pdf".into(), None, elec, None)
+            .unwrap();
+        let _ = ctx.run_ui(make_raw_input(1360.0, 900.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        assert!(
+            app.last_canvas_size.x > 800.0 && app.last_canvas_size.y > 700.0,
+            "R3-B1 failure: CentralPanel canvas collapsed at 1360x900! last_canvas_size={:?}",
+            app.last_canvas_size
+        );
+        assert!(
+            !app.viewport.needs_initial_fit,
+            "R3-B1 failure: initial page fit never ran because canvas height collapsed!"
+        );
+
+        // Toggle thumbnail rail & test 900x620 + active modal + dismissed modal
+        app.prefs.show_thumbnails = false;
+        app.password_modal = Some(PasswordModalState {
+            display_name: "Locked.pdf".into(),
+            path: None,
+            initial_fingerprint: None,
+            raw_bytes: Vec::new(),
+            password_input: String::new(),
+            error_msg: None,
+        });
+        let _ = ctx.run_ui(make_raw_input(900.0, 620.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        assert!(
+            app.last_canvas_size.x > 700.0 && app.last_canvas_size.y > 450.0,
+            "R3-B1 failure: CentralPanel canvas collapsed at 900x620 with modal! last_canvas_size={:?}",
+            app.last_canvas_size
+        );
+        app.password_modal = None;
+        app.prefs.show_thumbnails = true;
+        let _ = ctx.run_ui(make_raw_input(900.0, 620.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        assert!(
+            app.last_canvas_size.x > 500.0 && app.last_canvas_size.y > 450.0,
+            "R3-B1 failure: CentralPanel canvas collapsed at 900x620 after modal dismissed! last_canvas_size={:?}",
+            app.last_canvas_size
+        );
+
+        // 3. R3-M1: Native vector block active across `on_revision_changed()` MUST keep `expected_scan_params_hash == 0`
+        // and accept its regenerated clean surface texture (never discarding it due to non-zero scan hash)!
+        let native_bid = app.session.as_ref().unwrap().blocks_on_page(0)[0].id;
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), native_bid, &mut app.catalog);
+        assert_eq!(app.editor.engine, BlockEngineKind::NativeVector);
+        app.on_revision_changed();
+        let rev = app.session.as_ref().unwrap().current_revision();
+        let dpi_milli = app.current_dpi_bucket(app.last_pixels_per_point);
+        let dummy = egui::ColorImage::filled([8, 8], egui::Color32::WHITE);
+        let tex = ctx.load_texture("native_clean", dummy, egui::TextureOptions::LINEAR);
+        let (_, req_hash) =
+            app.compute_clean_surface_scan_hash(native_bid, Some(app.editor.draft_scan_params));
+        assert_eq!(
+            req_hash, 0,
+            "R3-M1 failure: NativeVector block produced non-zero scan_params_hash {req_hash}!"
+        );
+        app.store_clean_surface_texture_checked(native_bid, rev, dpi_milli, req_hash, tex);
+        assert!(
+            app.has_pinned_clean_surface_for_active_block(),
+            "R3-M1 failure: native vector clean surface was rejected after on_revision_changed()!"
+        );
     }
 }

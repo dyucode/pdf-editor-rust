@@ -52,8 +52,12 @@ pub struct ParagraphRaster {
 /// Computes a safe paragraph rasterization DPI guaranteed to keep both axes `<= max_side`
 /// and total RGBA pixels `<= MAX_PARAGRAPH_PIXELS` without an artificial minimum-scale floor (fixes B4 & R2-M5).
 pub fn clamp_paragraph_raster_dpi(layout: &ParagraphLayout, desired_dpi: f64, max_side: u32) -> f64 {
-    let clamped_side = max_side.min(MAX_PARAGRAPH_TEXTURE_SIDE).max(64);
-    let side_cap = (clamped_side.saturating_sub(8)).max(16) as f64;
+    let clamped_side = max_side.clamp(1, MAX_PARAGRAPH_TEXTURE_SIDE);
+    let side_cap = if clamped_side > 16 {
+        (clamped_side - 8) as f64
+    } else {
+        clamped_side as f64
+    };
     let req_w = layout
         .lines
         .iter()
@@ -105,7 +109,8 @@ pub fn rasterize_layout_with_scale(
     grain_seed: u64,
     max_side: u32,
 ) -> ParagraphRaster {
-    let side_limit = max_side.min(MAX_PARAGRAPH_TEXTURE_SIDE).max(64);
+    let side_limit = max_side.clamp(1, MAX_PARAGRAPH_TEXTURE_SIDE);
+    let pad = if side_limit > 16 { 8 } else { 0 };
     let safe_dpi = clamp_paragraph_raster_dpi(layout, dpi, side_limit);
     let mut scale = (safe_dpi / 72.0).max(1e-6);
     let req_w = layout
@@ -121,11 +126,11 @@ pub fn rasterize_layout_with_scale(
         .max(layout.bounds_local.height())
         .max(1.0);
     let mut px_w = ((req_w * scale).ceil() as u32)
-        .saturating_add(8)
-        .clamp(8, side_limit);
+        .saturating_add(pad)
+        .clamp(1, side_limit);
     let mut px_h = ((req_h * scale).ceil() as u32)
-        .saturating_add(8)
-        .clamp(8, side_limit);
+        .saturating_add(pad)
+        .clamp(1, side_limit);
     // R2-M5: Enforce absolute integer pixel-product budget even on 300,000 x 300,000 pt geometries!
     if (px_w as usize).saturating_mul(px_h as usize) > MAX_PARAGRAPH_PIXELS {
         let shrink = (MAX_PARAGRAPH_PIXELS as f64 / ((px_w as f64) * (px_h as f64))).sqrt();

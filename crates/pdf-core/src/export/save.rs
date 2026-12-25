@@ -82,17 +82,65 @@ struct DestinationSlot {
 }
 
 fn normalize_dest_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    if let Some(parent) = path.parent() {
+    let resolved = if let Ok(canon) = fs::canonicalize(path) {
+        canon
+    } else if let Some(parent) = path.parent() {
         if let Ok(canon_parent) = fs::canonicalize(parent) {
             if let Some(name) = path.file_name() {
-                return canon_parent.join(name);
+                canon_parent.join(name)
+            } else {
+                path.to_path_buf()
             }
+        } else {
+            path.to_path_buf()
         }
+    } else {
+        path.to_path_buf()
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
     }
-    path.to_path_buf()
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Atomically writes `data` to `target_path` via a sibling `create_new` temporary file, `sync_all()`,
+/// and `fs::rename`, cleaning up the temp file and leaving `target_path` untouched on any failure (fixes R2-M3).
+pub fn atomic_write_bytes_to_path(target_path: &Path, data: &[u8]) -> Result<()> {
+    let parent_dir = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent_dir.exists() {
+        return Err(PdfCoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("目标目录不存在: {}", parent_dir.display()),
+        )));
+    }
+    let stem = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output.bin");
+    let tmp_path = parent_dir.join(format!(".{stem}.tmp-{}", Uuid::new_v4()));
+    let res = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target_path)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn verify_expected_baseline(
@@ -1481,6 +1529,361 @@ mod tests {
             huge_rgba.as_raw().len() <= 16 * 1024 * 1024,
             "B4 failure: paragraph RGBA buffer allocated {} bytes (> 16 MiB budget)!",
             huge_rgba.as_raw().len()
+        );
+    }
+
+    #[test]
+    fn test_r2_release_gates_scan_scale_under_budget_auto_decrypt_and_repeated_contents() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+
+        // 1. R2-B2: Real RC4-128 encrypted PDF with EMPTY user password `""` and owner password `"owner-secret"`
+        // (`lopdf::load_mem` auto-decrypts it -> `open_pdf_session` MUST still detect `was_unlocked == true`!)
+        let mut enc_doc = Document::load_mem(&build_colored_card_pdf()).unwrap();
+        enc_doc.trailer.set(
+            "ID",
+            vec![
+                Object::String(b"0123456789abcdef".to_vec(), lopdf::StringFormat::Literal),
+                Object::String(b"0123456789abcdef".to_vec(), lopdf::StringFormat::Literal),
+            ],
+        );
+        let enc_state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+            document: &enc_doc,
+            owner_password: "owner-secret",
+            user_password: "",
+            key_length: 128,
+            permissions: lopdf::Permissions::PRINTABLE,
+        })
+        .unwrap();
+        enc_doc.encrypt(&enc_state).unwrap();
+        let mut enc_bytes = Vec::new();
+        enc_doc.save_to(&mut enc_bytes).unwrap();
+
+        let (_, _, was_unlocked) =
+            open_pdf_session(DocumentId(501), enc_bytes, None, LayoutGranularity::Paragraph)
+                .unwrap();
+        assert!(
+            was_unlocked,
+            "R2-B2 failure: automatic lopdf decryption of empty-user-password PDF was NOT detected (`was_unlocked == false`)!"
+        );
+
+        // 2. R2-B3: Indirect `/Contents` array with REPEATED stream reference `[s_draw1, s_box, s_shift, s_box, s_txt]`!
+        // Editing `s_txt` MUST preserve BOTH drawn occurrences of `s_box` (`y_pdf = 740` AND `y_pdf = 440`)!
+        let mut rep_doc = Document::with_version("1.7");
+        let rep_pages = rep_doc.new_object_id();
+        let f_rep = rep_doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let res_rep = rep_doc.add_object(dictionary! { "Font" => dictionary! { "F1" => f_rep } });
+        let s_box = rep_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("rg", vec![0.1.into(), 0.1.into(), 0.1.into()]),
+                    Operation::new("re", vec![80.into(), 720.into(), 120.into(), 40.into()]),
+                    Operation::new("f", vec![]),
+                    Operation::new("Q", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let s_shift = rep_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![Operation::new(
+                    "cm",
+                    vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), (-300).into()],
+                )],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let s_txt = rep_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![80.into(), 500.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("EditMeOnly")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let indirect_rep_arr = rep_doc.add_object(Object::Array(vec![
+            s_box.into(),
+            s_shift.into(),
+            s_box.into(),
+            s_txt.into(),
+        ]));
+        let p_rep = rep_doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => rep_pages,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_rep, "Contents" => indirect_rep_arr,
+        });
+        rep_doc.objects.insert(
+            rep_pages,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p_rep.into()], "Count" => 1 }),
+        );
+        let cat_rep = rep_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => rep_pages });
+        rep_doc.trailer.set("Root", cat_rep);
+        let mut raw_rep = Vec::new();
+        rep_doc.save_to(&mut raw_rep).unwrap();
+
+        let (mut sess_rep, _, _) =
+            open_pdf_session(DocumentId(502), raw_rep, None, LayoutGranularity::Paragraph).unwrap();
+        let bid_rep = sess_rep.blocks_on_page(0)[0].id;
+        let geom_rep = sess_rep.block(bid_rep).unwrap().geometry;
+        sess_rep.commit_block_edit(
+            bid_rep,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "UpdatedText".to_string(),
+                    font_family: "Arial".to_string(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom_rep,
+            None,
+        );
+        let out_rep =
+            materialize_revision(&sess_rep, sess_rep.current_revision(), &mut catalog, None)
+                .unwrap();
+        let bmp_rep = PageRenderer::render_full_page_pdf_bytes(&out_rep, 0, 72.0).unwrap();
+        // First box at PDF y=720..760 -> page y = 82..122; second box shifted -300 -> PDF y=420..460 -> page y = 382..422!
+        let idx_top = ((100 * bmp_rep.width + 120) * 4) as usize;
+        let idx_bot = ((400 * bmp_rep.width + 120) * 4) as usize;
+        assert!(
+            bmp_rep.pixels[idx_top] < 60 && bmp_rep.pixels[idx_bot] < 60,
+            "R2-B3 failure: second occurrence of repeated /Contents stream vanished! top_r={}, bot_r={}",
+            bmp_rep.pixels[idx_top],
+            bmp_rep.pixels[idx_bot]
+        );
+
+        // 3. R2-B1 & R2-M5: Large scan paragraph triggering raster budget reduction MUST preserve physical
+        // glyph coordinates in the composited PDF (NOT shrink text toward top-left!), and extreme dimensions obey 16 MiB cap!
+        let mut big_scan = Document::with_version("1.7");
+        let bs_pages = big_scan.new_object_id();
+        let bs_im = big_scan.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 900, "Height" => 1400,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            vec![250u8; 900 * 1400 * 3],
+        ));
+        let bs_res = big_scan.add_object(dictionary! { "XObject" => dictionary! { "ImBig" => bs_im } });
+        let bs_c = big_scan.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("cm", vec![900.into(), 0.into(), 0.into(), 1400.into(), 0.into(), 0.into()]),
+                    Operation::new("Do", vec![Object::Name(b"ImBig".to_vec())]),
+                    Operation::new("Q", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let bs_p = big_scan.add_object(dictionary! {
+            "Type" => "Page", "Parent" => bs_pages,
+            "MediaBox" => vec![0.into(), 0.into(), 900.into(), 1400.into()],
+            "Resources" => bs_res, "Contents" => bs_c,
+        });
+        big_scan.objects.insert(
+            bs_pages,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![bs_p.into()], "Count" => 1 }),
+        );
+        let bs_cat = big_scan.add_object(dictionary! { "Type" => "Catalog", "Pages" => bs_pages });
+        big_scan.trailer.set("Root", bs_cat);
+        let mut raw_bs = Vec::new();
+        big_scan.save_to(&mut raw_bs).unwrap();
+
+        // Paragraph box spans y = 100..1300 (height = 1200 pt, width = 800 pt), with 30 blank lines then dark ink at bottom (~y = 950..1150 pt)!
+        // At 216 DPI (`3 px/pt`), unbudgeted bitmap would be `2400 x 3600 = 8.64M px > 4M px`, forcing `clamp_paragraph_raster_dpi`!
+        let big_rect = RectPt::new(50.0, 100.0, 850.0, 1300.0);
+        let big_geom = ParagraphGeometry::from_page_rect(big_rect);
+        let mut bottom_heavy_txt = "\n".repeat(28);
+        bottom_heavy_txt.push_str("底部物理位置保持不缩小验证██████████");
+        let sess_bs = DocumentSession::new(
+            DocumentId(503),
+            raw_bs,
+            vec![crate::document::EditableBlock {
+                id: crate::document::BlockId(1),
+                engine: crate::document::BlockEngineKind::ScannedImage,
+                capability: crate::document::EditCapability::ScanEditable,
+                source: crate::document::SourceAnchor::ScanRegion {
+                    page_index: 0,
+                    original_bounds: RectPt::new(50.0, 100.0, 200.0, 130.0),
+                    hidden_ocr_glyph_ids: Vec::new(),
+                    ocr_confidence: 0.99,
+                },
+                original_content: BlockContent::Deleted,
+                original_geometry: big_geom,
+                current: BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: bottom_heavy_txt,
+                        font_family: "SimHei".to_string(),
+                        font_size_pt: 24.0,
+                        color: ColorRgba::rgb(10, 10, 10),
+                        bold: true,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.35,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                },
+                geometry: big_geom,
+                scan_params: crate::document::ScanRepairParams {
+                    scan_realism: 0.0,
+                    ..Default::default()
+                },
+                z_order: 1,
+                dirty: true,
+                version: 1,
+            }],
+        );
+        let out_bs =
+            materialize_revision(&sess_bs, sess_bs.current_revision(), &mut catalog, None).unwrap();
+        let bmp_bs = PageRenderer::render_full_page_pdf_bytes(&out_bs, 0, 72.0).unwrap();
+        // 28 newlines * (24 * 1.35 = 32.4 pt) = 907 pt local -> page y = 100 + 907 = ~1007 pt!
+        // If R2-B1 bug shrinks by ~0.68x, ink lands up around page y ~ 710 pt instead of 980..1060 pt!
+        let mut dark_at_intended_bottom = 0usize;
+        for y in 975..1075 {
+            for x in 50..500 {
+                let idx = ((y * bmp_bs.width + x) * 4) as usize;
+                if bmp_bs.pixels[idx] < 120 {
+                    dark_at_intended_bottom += 1;
+                }
+            }
+        }
+        assert!(
+            dark_at_intended_bottom > 30,
+            "R2-B1 failure: budget-clamped scan paragraph shrunk physically instead of landing at y=975..1075! dark_px={dark_at_intended_bottom}"
+        );
+
+        // R2-M5 extreme 300,000 x 300,000 pt box check
+        let extreme_lay = crate::typography::shape_paragraph(
+            &mut catalog,
+            &[RichSpan {
+                text: "A".to_string(),
+                font_family: "Arial".to_string(),
+                font_size_pt: 12.0,
+                color: ColorRgba::BLACK,
+                bold: false,
+                italic: false,
+            }],
+            RectPt::new(0.0, 0.0, 300_000.0, 300_000.0),
+            1.2,
+            TextAlignment::Left,
+        );
+        let extreme_rgba =
+            crate::scan::rasterize_layout_to_rgba(&mut catalog, &extreme_lay, 72.0, 0.0, 1);
+        assert!(
+            extreme_rgba.as_raw().len() <= 16 * 1024 * 1024,
+            "R2-M5 failure: extreme 300,000pt paragraph allocated {} bytes (> 16 MiB cap) due to minimum scale floor!",
+            extreme_rgba.as_raw().len()
+        );
+
+        // 4. R2-M6: Hidden `Tr=3` OCR layer using `Identity-H` WITHOUT `/ToUnicode` over a raster image
+        // MUST NOT be trusted as `ScanEditable` with garbage CID characters — it MUST downgrade to `ManualRegionOnly`!
+        let mut hid_doc = Document::with_version("1.7");
+        let hid_pages = hid_doc.new_object_id();
+        let hid_im = hid_doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 200, "Height" => 100,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            vec![245u8; 200 * 100 * 3],
+        ));
+        let hid_cid = hid_doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2",
+            "BaseFont" => "NoUnicodeOCR", "DW" => 1000,
+        });
+        let hid_f = hid_doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0",
+            "BaseFont" => "NoUnicodeOCR", "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![hid_cid.into()],
+        });
+        let hid_res = hid_doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im0" => hid_im },
+            "Font" => dictionary! { "F0" => hid_f },
+        });
+        let hid_c = hid_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("cm", vec![595.into(), 0.into(), 0.into(), 842.into(), 0.into(), 0.into()]),
+                    Operation::new("Do", vec![Object::Name(b"Im0".to_vec())]),
+                    Operation::new("Q", vec![]),
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tr", vec![3.into()]),
+                    Operation::new("Tf", vec!["F0".into(), 14.into()]),
+                    Operation::new("Td", vec![80.into(), 700.into()]),
+                    Operation::new(
+                        "Tj",
+                        vec![Object::String(vec![0x00, 0x41, 0x00, 0x42], lopdf::StringFormat::Hexadecimal)],
+                    ),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let hid_p = hid_doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => hid_pages,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => hid_res, "Contents" => hid_c,
+        });
+        hid_doc.objects.insert(
+            hid_pages,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![hid_p.into()], "Count" => 1 }),
+        );
+        let hid_cat = hid_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => hid_pages });
+        hid_doc.trailer.set("Root", hid_cat);
+        let ip_hid = interpret_page(&hid_doc, 0).unwrap();
+        let blks_hid = crate::content::reconstruct_paragraphs(&ip_hid, LayoutGranularity::Paragraph, 1);
+        assert_eq!(blks_hid.len(), 1);
+        assert_eq!(
+            blks_hid[0].capability,
+            crate::document::EditCapability::ManualRegionOnly,
+            "R2-M6 failure: unverified Identity-H hidden OCR layer bypassed Unicode check as {:?}!",
+            blks_hid[0].capability
+        );
+
+        // 5. R2-M7: Ink sampler on a certificate crop containing dark text + bright red official seal
+        // MUST pick the neutral dark text ink rather than skewing red!
+        let mut cert_crop = image::RgbImage::from_pixel(120, 40, image::Rgb([246, 245, 240]));
+        // Neutral dark text pixels (~3% of crop: 144 pixels)
+        for y in 14..22 {
+            for x in 15..33 {
+                cert_crop.put_pixel(x, y, image::Rgb([28, 30, 34]));
+            }
+        }
+        // Larger bright red seal overlap (~8% of crop: 384 pixels)
+        for y in 8..24 {
+            for x in 70..94 {
+                cert_crop.put_pixel(x, y, image::Rgb([210, 28, 28]));
+            }
+        }
+        let sampled = crate::scan::sample_deep_ink_and_paper(&cert_crop);
+        assert!(
+            sampled.ink_color.r < 90 && sampled.ink_color.r.abs_diff(sampled.ink_color.b) < 35,
+            "R2-M7 failure: red official seal polluted sampled text ink color: {:?}",
+            sampled.ink_color
         );
     }
 }

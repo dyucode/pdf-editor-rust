@@ -8,10 +8,10 @@ use pdf_core::document::{
     ScanRepairParams, SourceAnchor, TextAlignment,
 };
 use pdf_core::geometry::{PagePoint, PageViewportTransform, ParagraphGeometry, RectPt};
-use pdf_core::scan::{clamp_paragraph_raster_dpi, rasterize_layout_to_rgba};
+use pdf_core::scan::{clamp_paragraph_raster_dpi, rasterize_layout_with_scale};
 use pdf_core::typography::{
-    fit_paragraph_font_scale, resolve_paragraph_layout, CaretNavigator, CaretStop, FontCatalog,
-    FontMatchResult, ParagraphLayout, ParagraphLayoutMode,
+    fit_paragraph_font_scale, resolve_paragraph_layout, CaretAffinity, CaretNavigator, CaretStop,
+    FontCatalog, FontMatchResult, ParagraphLayout, ParagraphLayoutMode,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -53,6 +53,7 @@ struct DraftUndoSnapshot {
     geometry: ParagraphGeometry,
     scan_params: ScanRepairParams,
     caret_byte: usize,
+    caret_affinity: CaretAffinity,
     selection_anchor_byte: Option<usize>,
     layout_mode: ParagraphLayoutMode,
 }
@@ -67,6 +68,7 @@ pub struct ParagraphEditingSession {
     pub actively_typing: bool,
     pub ime: ImeCompositionState,
     pub caret_byte: usize,
+    pub caret_affinity: CaretAffinity,
     pub selection_anchor_byte: Option<usize>,
     pub layout_mode: ParagraphLayoutMode,
     pub draft_spans: Vec<RichSpan>,
@@ -87,7 +89,7 @@ pub struct ParagraphEditingSession {
     undo_stack: Vec<DraftUndoSnapshot>,
     redo_stack: Vec<DraftUndoSnapshot>,
     last_typing_burst_sec: Option<f64>,
-    preview_tex: Option<(u64, egui::TextureHandle)>,
+    preview_tex: Option<(u64, f64, egui::TextureHandle)>,
 }
 
 impl Default for ParagraphEditingSession {
@@ -102,6 +104,7 @@ impl Default for ParagraphEditingSession {
             actively_typing: false,
             ime: ImeCompositionState::default(),
             caret_byte: 0,
+            caret_affinity: CaretAffinity::Trailing,
             selection_anchor_byte: None,
             layout_mode: ParagraphLayoutMode::OriginalPreserved,
             draft_spans: Vec::new(),
@@ -176,6 +179,7 @@ impl ParagraphEditingSession {
         self.preview_tex = None;
         self.rebuild_layout(catalog);
         self.caret_byte = 0;
+        self.caret_affinity = CaretAffinity::Trailing;
         self.selection_anchor_byte = None;
     }
 
@@ -273,7 +277,7 @@ impl ParagraphEditingSession {
         self.draft_alignment = align;
         self.draft_auto_shrink = shrink;
         self.draft_geometry = blk.geometry;
-        self.original_page_bounds = blk.original_geometry.page_bounds().union(&blk.geometry.page_bounds());
+        self.original_page_bounds = blk.geometry.page_bounds();
         self.draft_scan_params = blk.scan_params;
         self.ocr_confidence = ocr_conf;
         self.font_match = Some(matched);
@@ -288,6 +292,7 @@ impl ParagraphEditingSession {
 
         self.rebuild_layout(catalog);
         self.caret_byte = self.cached_plain_text.len();
+        self.caret_affinity = CaretAffinity::Trailing;
         self.selection_anchor_byte = None;
     }
 
@@ -365,6 +370,7 @@ impl ParagraphEditingSession {
             geometry: self.draft_geometry,
             scan_params: self.draft_scan_params,
             caret_byte: self.caret_byte,
+            caret_affinity: self.caret_affinity,
             selection_anchor_byte: self.selection_anchor_byte,
             layout_mode: self.layout_mode,
         }
@@ -378,8 +384,10 @@ impl ParagraphEditingSession {
         self.draft_geometry = snap.geometry;
         self.draft_scan_params = snap.scan_params;
         self.layout_mode = snap.layout_mode;
+        self.preview_tex = None;
         self.rebuild_layout(catalog);
         self.caret_byte = snap.caret_byte.min(self.cached_plain_text.len());
+        self.caret_affinity = snap.caret_affinity;
         self.selection_anchor_byte = snap
             .selection_anchor_byte
             .map(|a| a.min(self.cached_plain_text.len()));
@@ -748,6 +756,7 @@ impl ParagraphEditingSession {
                     self.layout_mode = ParagraphLayoutMode::EditedReflow;
                     self.rebuild_layout(catalog);
                     self.caret_byte = (start + committed.len()).min(self.cached_plain_text.len());
+                    self.caret_affinity = CaretAffinity::Trailing;
                     self.selection_anchor_byte = None;
                 }
                 if self.pending_ime_transition.is_some() {
@@ -816,6 +825,7 @@ impl ParagraphEditingSession {
         self.layout_mode = ParagraphLayoutMode::EditedReflow;
         self.rebuild_layout(catalog);
         self.caret_byte = (start + clean.len()).min(self.cached_plain_text.len());
+        self.caret_affinity = CaretAffinity::Trailing;
         self.selection_anchor_byte = None;
     }
 
@@ -842,6 +852,7 @@ impl ParagraphEditingSession {
         self.layout_mode = ParagraphLayoutMode::EditedReflow;
         self.rebuild_layout(catalog);
         self.caret_byte = (start + clean.len()).min(self.cached_plain_text.len());
+        self.caret_affinity = CaretAffinity::Trailing;
         self.selection_anchor_byte = None;
     }
 
@@ -932,6 +943,7 @@ impl ParagraphEditingSession {
                 if !modifiers.shift {
                     if let Some(sel) = self.selected_byte_range() {
                         self.caret_byte = sel.start;
+                        self.caret_affinity = CaretAffinity::Trailing;
                         self.selection_anchor_byte = None;
                         return None;
                     }
@@ -940,6 +952,7 @@ impl ParagraphEditingSession {
                 }
                 self.caret_byte =
                     CaretNavigator::prev_grapheme_offset(&self.cached_plain_text, self.caret_byte);
+                self.caret_affinity = CaretAffinity::Trailing;
                 if !modifiers.shift {
                     self.selection_anchor_byte = None;
                 }
@@ -948,6 +961,7 @@ impl ParagraphEditingSession {
                 if !modifiers.shift {
                     if let Some(sel) = self.selected_byte_range() {
                         self.caret_byte = sel.end;
+                        self.caret_affinity = CaretAffinity::Trailing;
                         self.selection_anchor_byte = None;
                         return None;
                     }
@@ -956,13 +970,15 @@ impl ParagraphEditingSession {
                 }
                 self.caret_byte =
                     CaretNavigator::next_grapheme_offset(&self.cached_plain_text, self.caret_byte);
+                self.caret_affinity = CaretAffinity::Trailing;
                 if !modifiers.shift {
                     self.selection_anchor_byte = None;
                 }
             }
             egui::Key::ArrowUp | egui::Key::ArrowDown => {
                 if let Some(layout) = &self.cached_layout {
-                    let cur = CaretNavigator::caret_for_byte(layout, self.caret_byte);
+                    let cur =
+                        CaretNavigator::caret_for_byte_with_affinity(layout, self.caret_byte, self.caret_affinity);
                     let target_line = if key == egui::Key::ArrowUp {
                         cur.line_index.saturating_sub(1)
                     } else {
@@ -974,7 +990,10 @@ impl ParagraphEditingSession {
                     let mid_y = 0.5
                         * (layout.lines[target_line].top_y_pt
                             + layout.lines[target_line].bottom_y_pt);
-                    self.caret_byte = CaretNavigator::hit_test_local(layout, cur.x_pt, mid_y);
+                    let (hit_byte, hit_aff) =
+                        CaretNavigator::hit_test_local_with_affinity(layout, cur.x_pt, mid_y);
+                    self.caret_byte = hit_byte;
+                    self.caret_affinity = hit_aff;
                     if !modifiers.shift {
                         self.selection_anchor_byte = None;
                     }
@@ -985,10 +1004,13 @@ impl ParagraphEditingSession {
                     self.selection_anchor_byte = Some(self.caret_byte);
                 }
                 if let Some(layout) = &self.cached_layout {
-                    let cur = CaretNavigator::caret_for_byte(layout, self.caret_byte);
+                    let cur =
+                        CaretNavigator::caret_for_byte_with_affinity(layout, self.caret_byte, self.caret_affinity);
                     self.caret_byte = layout.lines[cur.line_index].byte_range.start;
+                    self.caret_affinity = CaretAffinity::Trailing;
                 } else {
                     self.caret_byte = 0;
+                    self.caret_affinity = CaretAffinity::Trailing;
                 }
                 if !modifiers.shift {
                     self.selection_anchor_byte = None;
@@ -999,10 +1021,18 @@ impl ParagraphEditingSession {
                     self.selection_anchor_byte = Some(self.caret_byte);
                 }
                 if let Some(layout) = &self.cached_layout {
-                    let cur = CaretNavigator::caret_for_byte(layout, self.caret_byte);
+                    let cur =
+                        CaretNavigator::caret_for_byte_with_affinity(layout, self.caret_byte, self.caret_affinity);
                     self.caret_byte = layout.lines[cur.line_index].byte_range.end;
+                    // R2-U2: Keep caret visually anchored to the end of this wrapped line rather than jumping to line + 1!
+                    self.caret_affinity = if cur.line_index + 1 < layout.lines.len() {
+                        CaretAffinity::Leading
+                    } else {
+                        CaretAffinity::Trailing
+                    };
                 } else {
                     self.caret_byte = self.cached_plain_text.len();
+                    self.caret_affinity = CaretAffinity::Trailing;
                 }
                 if !modifiers.shift {
                     self.selection_anchor_byte = None;
@@ -1083,7 +1113,7 @@ impl ParagraphEditingSession {
             .inverse()
             .map(|inv| inv.apply(pt.x, pt.y))
             .unwrap_or((pt.x, pt.y));
-        let hit = CaretNavigator::hit_test_local(layout, lx, ly);
+        let (hit, aff) = CaretNavigator::hit_test_local_with_affinity(layout, lx, ly);
         if extend_selection {
             if self.selection_anchor_byte.is_none() {
                 self.selection_anchor_byte = Some(self.caret_byte);
@@ -1092,6 +1122,7 @@ impl ParagraphEditingSession {
             self.selection_anchor_byte = Some(hit);
         }
         self.caret_byte = hit;
+        self.caret_affinity = aff;
     }
 
     pub fn select_word_at_caret(&mut self) {
@@ -1176,7 +1207,9 @@ impl ParagraphEditingSession {
 
     pub fn current_caret_stop(&self) -> CaretStop {
         match &self.cached_layout {
-            Some(l) => CaretNavigator::caret_for_byte(l, self.caret_byte),
+            Some(l) => {
+                CaretNavigator::caret_for_byte_with_affinity(l, self.caret_byte, self.caret_affinity)
+            }
             None => CaretStop {
                 byte_index: 0,
                 line_index: 0,
@@ -1228,7 +1261,28 @@ impl ParagraphEditingSession {
             ViewportState::page_rect_to_screen(xform, RectPt::new(p0x, p0y, p1x, p1y))
         };
 
-        // 2. Paint selection highlight rectangles across wrapped lines
+        // 2. B7 + M1 + R2-U5: Paint localized provisional paper backdrop BEFORE selection highlights,
+        // covering separate original/destination bounds (never their union rectangle across intervening content!)
+        let use_provisional_backdrop =
+            self.should_paint_provisional_backdrop_and_glyphs(layer2_surface_painted);
+        if use_provisional_backdrop {
+            let paper_fill = if self.engine == BlockEngineKind::ScannedImage {
+                egui::Color32::from_rgba_unmultiplied(249, 247, 242, 246)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 246)
+            };
+            let orig_scr = ViewportState::page_rect_to_screen(xform, self.original_page_bounds);
+            painter.rect_filled(orig_scr.expand(1.5), egui::CornerRadius::same(2), paper_fill);
+            if self.original_page_bounds != page_rect {
+                painter.rect_filled(
+                    frame_screen.expand(1.5),
+                    egui::CornerRadius::same(2),
+                    paper_fill,
+                );
+            }
+        }
+
+        // 3. Paint selection highlight rectangles across wrapped lines (always visible above provisional backdrop!)
         if let (Some(sel), Some(layout)) = (self.selected_byte_range(), &self.cached_layout) {
             let sel_fill = if tokens.is_dark {
                 egui::Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 95)
@@ -1243,29 +1297,18 @@ impl ParagraphEditingSession {
             }
         }
 
-        // 3. B7 + M1 + M10: Paint replacement glyphs whenever Layer 2 clean surface is painted,
-        // provisional net-new insert is active, OR the user has already started typing (`EditedReflow`)
-        // while background clean surface is still generating (using an immediate provisional paper backdrop)!
-        let use_provisional_backdrop =
-            self.should_paint_provisional_backdrop_and_glyphs(layer2_surface_painted);
-        if use_provisional_backdrop {
-            let cover_pt = self.original_page_bounds.union(&page_rect);
-            let cover_scr = ViewportState::page_rect_to_screen(xform, cover_pt);
-            let paper_fill = if self.engine == BlockEngineKind::ScannedImage {
-                egui::Color32::from_rgba_unmultiplied(249, 247, 242, 246)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 246)
-            };
-            painter.rect_filled(cover_scr.expand(1.5), egui::CornerRadius::same(2), paper_fill);
-        }
-
         let can_paint_glyphs = (self.should_paint_replacement_glyphs()
             && (layer2_surface_painted || self.provisional_insert_page.is_some()))
             || use_provisional_backdrop;
         if can_paint_glyphs {
             if let Some(layout) = &self.cached_layout {
                 let ppp = ui.ctx().pixels_per_point() as f64;
-                let max_tex_side = ui.input(|i| i.max_texture_side as u32).max(1024);
+                let reported_max = ui.input(|i| i.max_texture_side as u32);
+                let max_tex_side = if reported_max == 0 {
+                    2048
+                } else {
+                    reported_max.min(pdf_core::scan::MAX_PARAGRAPH_TEXTURE_SIDE)
+                };
                 let raw_dpi = (72.0 * xform.zoom * ppp).clamp(72.0, 360.0);
                 let eff_dpi = clamp_paragraph_raster_dpi(layout, raw_dpi, max_tex_side);
                 let realism = if self.engine == BlockEngineKind::ScannedImage {
@@ -1277,6 +1320,7 @@ impl ParagraphEditingSession {
                 let mut hasher = DefaultHasher::new();
                 self.layout_generation.hash(&mut hasher);
                 ((eff_dpi * 4.0).round() as u32).hash(&mut hasher);
+                max_tex_side.hash(&mut hasher);
                 ((realism * 100.0).round() as u32).hash(&mut hasher);
                 self.draft_scan_params.grain_seed.hash(&mut hasher);
                 let key_hash = hasher.finish();
@@ -1284,31 +1328,32 @@ impl ParagraphEditingSession {
                 let needs_regen = self
                     .preview_tex
                     .as_ref()
-                    .map(|(h, _)| *h != key_hash)
+                    .map(|(h, _, _)| *h != key_hash)
                     .unwrap_or(true);
                 if needs_regen {
-                    let rgba = rasterize_layout_to_rgba(
+                    let raster = rasterize_layout_with_scale(
                         catalog,
                         layout,
                         eff_dpi,
                         realism,
                         self.draft_scan_params.grain_seed,
+                        max_tex_side,
                     );
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    let size = [raster.image.width() as usize, raster.image.height() as usize];
+                    let color_img =
+                        egui::ColorImage::from_rgba_unmultiplied(size, raster.image.as_raw());
                     let handle = ui.ctx().load_texture(
                         "paragraph_live_glyphs",
                         color_img,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.preview_tex = Some((key_hash, handle));
+                    self.preview_tex = Some((key_hash, raster.pixels_per_point.max(1e-6), handle));
                 }
 
-                if let Some((_, tex)) = &self.preview_tex {
-                    let scale = eff_dpi / 72.0;
+                if let Some((_, scale, tex)) = &self.preview_tex {
                     let res = tex.resolution();
-                    let w_pt = res[0] as f64 / scale;
-                    let h_pt = res[1] as f64 / scale;
+                    let w_pt = res[0] as f64 / *scale;
+                    let h_pt = res[1] as f64 / *scale;
                     let dst = local_to_screen_rect(0.0, 0.0, w_pt, h_pt);
                     painter.image(
                         tex.id(),

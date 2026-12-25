@@ -90,6 +90,7 @@ pub fn extract_page_box_spec(doc: &Document, page_id: ObjectId) -> PageBoxSpec {
 struct InterpreterCtx<'a> {
     doc: &'a Document,
     viewport: PageViewportTransform,
+    current_top_stream_slot: usize,
     next_glyph_uid: u64,
     next_draw_seq: u64,
     glyphs: Vec<SourceGlyph>,
@@ -468,6 +469,7 @@ impl<'a> InterpreterCtx<'a> {
 
             self.glyphs.push(SourceGlyph {
                 glyph_uid: uid,
+                top_stream_slot: self.current_top_stream_slot,
                 stream_id,
                 invocation_path: invocation_path.to_vec(),
                 operator_index: op_idx,
@@ -626,6 +628,7 @@ pub fn interpret_page(doc: &Document, page_index: u32) -> Result<InterpretedPage
     let mut ctx = InterpreterCtx {
         doc,
         viewport,
+        current_top_stream_slot: 0,
         next_glyph_uid: 1,
         next_draw_seq: 1,
         glyphs: Vec::new(),
@@ -638,7 +641,8 @@ pub fn interpret_page(doc: &Document, page_index: u32) -> Result<InterpretedPage
     let mut gs = GraphicsState::default();
     let mut gs_stack = Vec::new();
     let mut page_text_matrices = TextMatrices::default();
-    for sid in stream_ids {
+    for (top_slot, sid) in stream_ids.into_iter().enumerate() {
+        ctx.current_top_stream_slot = top_slot;
         let stream = doc
             .get_object(sid)
             .and_then(|o| o.as_stream())

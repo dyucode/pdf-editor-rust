@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -15,7 +16,8 @@ use pdf_core::document::{
     BlockEngineKind, BlockId, DocumentId, DocumentSession, RevisionId, ScanRepairParams,
 };
 use pdf_core::export::{
-    pdf_has_digital_signature, FileFingerprint, SaveCoordinator, SaveOutcome,
+    atomic_write_bytes_to_path, pdf_has_digital_signature, FileFingerprint, SaveCoordinator,
+    SaveOutcome,
 };
 use pdf_core::geometry::{PageBoxSpec, PageRotation, RectPt};
 use pdf_core::rendering::{open_pdf_session, MemoryBudgetCache, PageRenderer, RgbaBitmap};
@@ -98,9 +100,46 @@ struct SignatureConfirmState {
 struct PasswordModalState {
     display_name: String,
     path: Option<PathBuf>,
+    initial_fingerprint: Option<FileFingerprint>,
     raw_bytes: Vec<u8>,
     password_input: String,
     error_msg: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CleanSurfaceIdentity {
+    pub block_id: BlockId,
+    pub revision: RevisionId,
+    pub dpi_milli: u32,
+    pub scan_params_hash: u64,
+}
+
+pub fn hash_scan_repair_params(p: &ScanRepairParams) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.mask_dilation_px.hash(&mut h);
+    p.protect_lines.hash(&mut h);
+    p.grain_seed.hash(&mut h);
+    h.finish()
+}
+
+fn paths_refer_to_same_destination(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        let na = a.to_string_lossy().replace('/', "\\");
+        let nb = b.to_string_lossy().replace('/', "\\");
+        na.trim_end_matches('\\')
+            .eq_ignore_ascii_case(nb.trim_end_matches('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 pub struct PdfEditorApp {
@@ -119,6 +158,8 @@ pub struct PdfEditorApp {
     pub has_digital_signature: bool,
     pub was_auto_unlocked: bool,
     pub confirmed_decrypted_overwrite: bool,
+    pub confirmed_signature_overwrite: bool,
+    durable_overwrite_confirmed: bool,
     pub page_count: u32,
     pub current_page: u32,
     pub page_specs: Vec<PageBoxSpec>,
@@ -138,6 +179,7 @@ pub struct PdfEditorApp {
     save_rx: Receiver<AsyncSaveMessage>,
     png_tx: Sender<AsyncPngExportMessage>,
     png_rx: Receiver<AsyncPngExportMessage>,
+    pub inflight_png_exports: Arc<AtomicUsize>,
 
     scheduler: Option<PriorityScheduler>,
     generation: u64,
@@ -148,10 +190,10 @@ pub struct PdfEditorApp {
     requested_originals: HashSet<u32>,
     thumbnail_textures: MemoryBudgetCache<(u32, RevisionId), egui::TextureHandle>,
     requested_thumbnails: HashSet<(u32, RevisionId)>,
-    /// B7: Pinned clean surface for `editor.active_block` — never overwritten by hover prewarming!
-    active_clean_surface: Option<(BlockId, RevisionId, egui::TextureHandle)>,
+    /// B7 + R2-M1: Pinned clean surface for `editor.active_block` including DPI & scan-parameter identity!
+    active_clean_surface: Option<(CleanSurfaceIdentity, egui::TextureHandle)>,
     /// Separate hover prewarm slot!
-    prewarmed_clean_surface: Option<(BlockId, RevisionId, egui::TextureHandle)>,
+    prewarmed_clean_surface: Option<(CleanSurfaceIdentity, egui::TextureHandle)>,
     ocr_completed_pages: HashSet<u32>,
     ocr_inflight_pages: HashSet<u32>,
 
@@ -189,6 +231,8 @@ impl PdfEditorApp {
             has_digital_signature: false,
             was_auto_unlocked: false,
             confirmed_decrypted_overwrite: false,
+            confirmed_signature_overwrite: false,
+            durable_overwrite_confirmed: false,
             page_count: 0,
             current_page: 0,
             page_specs: Vec::new(),
@@ -206,6 +250,7 @@ impl PdfEditorApp {
             save_rx,
             png_tx,
             png_rx,
+            inflight_png_exports: Arc::new(AtomicUsize::new(0)),
             scheduler: None,
             generation: 1,
             failed_render_keys: HashSet::new(),
@@ -322,13 +367,32 @@ impl PdfEditorApp {
     }
 
     pub fn open_pdf_from_disk(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = fs::read(path).map_err(|e| format!("无法读取文件 {}: {e}", path.display()))?;
+        // R2-M4: Capture `FileFingerprint` from the exact opened file descriptor BEFORE reading bytes
+        // so password retries never race against external modifications while the dialog is open!
+        let mut file =
+            fs::File::open(path).map_err(|e| format!("无法读取文件 {}: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("无法读取文件元数据 {}: {e}", path.display()))?;
+        let initial_fp = FileFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .map_err(|e| format!("无法读取文件 {}: {e}", path.display()))?;
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("文档.pdf")
             .to_string();
-        self.open_pdf_bytes(name, Some(path.to_path_buf()), bytes, None)
+        self.open_pdf_bytes_with_baseline(
+            name,
+            Some(path.to_path_buf()),
+            bytes,
+            None,
+            Some(initial_fp),
+        )
     }
 
     pub fn open_pdf_bytes(
@@ -337,6 +401,18 @@ impl PdfEditorApp {
         path: Option<PathBuf>,
         bytes: Vec<u8>,
         password: Option<&str>,
+    ) -> Result<(), String> {
+        let initial_fp = path.as_deref().and_then(FileFingerprint::from_path);
+        self.open_pdf_bytes_with_baseline(display_name, path, bytes, password, initial_fp)
+    }
+
+    pub fn open_pdf_bytes_with_baseline(
+        &mut self,
+        display_name: String,
+        path: Option<PathBuf>,
+        bytes: Vec<u8>,
+        password: Option<&str>,
+        initial_fingerprint: Option<FileFingerprint>,
     ) -> Result<(), String> {
         let doc_id = DocumentId(self.next_doc_num);
         self.next_doc_num += 1;
@@ -365,7 +441,8 @@ impl PdfEditorApp {
                 self.generation += 1;
                 self.editor_interaction_token = self.editor_interaction_token.wrapping_add(1);
 
-                self.file_baseline = path.as_deref().and_then(FileFingerprint::from_path);
+                self.file_baseline = initial_fingerprint
+                    .or_else(|| path.as_deref().and_then(FileFingerprint::from_path));
                 if let Some(p) = &path {
                     self.prefs.record_opened_path(p);
                     save_user_preferences(&self.prefs);
@@ -376,6 +453,8 @@ impl PdfEditorApp {
                 self.has_digital_signature = signed;
                 self.was_auto_unlocked = unlocked;
                 self.confirmed_decrypted_overwrite = false;
+                self.confirmed_signature_overwrite = false;
+                self.durable_overwrite_confirmed = false;
                 self.page_count = pages;
                 self.current_page = 0;
                 self.page_specs = specs;
@@ -385,7 +464,7 @@ impl PdfEditorApp {
                 self.password_modal = None;
 
                 self.status_banner = if unlocked {
-                    Some("已自动解除文档编辑限制密码，保存时将输出可自由编辑的标准 PDF".into())
+                    Some("已自动解除文档加密/编辑限制，覆盖保存前将询问确认（或可另存为新文件）".into())
                 } else if signed {
                     Some("提示：此 PDF 含有数字签名，编辑并保存后原签名将失效".into())
                 } else {
@@ -399,6 +478,7 @@ impl PdfEditorApp {
                 self.password_modal = Some(PasswordModalState {
                     display_name,
                     path,
+                    initial_fingerprint,
                     raw_bytes: bytes,
                     password_input: String::new(),
                     error_msg: if password.is_some() {
@@ -442,14 +522,150 @@ impl PdfEditorApp {
     pub fn requires_unencrypted_overwrite_confirmation(&self, dest: &Path) -> bool {
         self.was_auto_unlocked
             && !self.confirmed_decrypted_overwrite
-            && self.current_file_path.as_deref() == Some(dest)
+            && self
+                .current_file_path
+                .as_deref()
+                .is_some_and(|cur| paths_refer_to_same_destination(cur, dest))
+    }
+
+    pub fn requires_signature_overwrite_confirmation(&self, dest: &Path) -> bool {
+        self.has_digital_signature
+            && !self.confirmed_signature_overwrite
+            && self
+                .current_file_path
+                .as_deref()
+                .is_some_and(|cur| paths_refer_to_same_destination(cur, dest))
+    }
+
+    fn expected_scan_params_hash_for_block(&self, block_id: BlockId) -> u64 {
+        if self.editor.active_block == Some(block_id) {
+            if self.editor.engine == BlockEngineKind::ScannedImage {
+                return hash_scan_repair_params(&self.editor.draft_scan_params);
+            }
+            return 0;
+        }
+        if let Some(blk) = self.session.as_ref().and_then(|s| s.block(block_id)) {
+            if blk.engine == BlockEngineKind::ScannedImage {
+                return hash_scan_repair_params(&blk.scan_params);
+            }
+        }
+        0
+    }
+
+    pub fn store_clean_surface_texture_checked(
+        &mut self,
+        block_id: BlockId,
+        revision: RevisionId,
+        dpi_milli: u32,
+        scan_params_hash: u64,
+        tex: egui::TextureHandle,
+    ) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        if sess.current_revision() != revision {
+            return;
+        }
+        let expected_hash = self.expected_scan_params_hash_for_block(block_id);
+        if scan_params_hash != expected_hash {
+            return;
+        }
+        if let Some((existing, _)) = &self.active_clean_surface {
+            let target_dpi = self.current_dpi_bucket(1.25);
+            if self.editor.active_block == Some(block_id)
+                && existing.block_id == block_id
+                && existing.revision == revision
+                && existing.scan_params_hash == expected_hash
+                && existing.dpi_milli == target_dpi
+                && dpi_milli != target_dpi
+            {
+                return;
+            }
+        }
+        let id = CleanSurfaceIdentity {
+            block_id,
+            revision,
+            dpi_milli,
+            scan_params_hash,
+        };
+        if self.editor.active_block == Some(block_id) {
+            self.active_clean_surface = Some((id, tex));
+            self.editor.notify_clean_surface_ready(block_id);
+        } else {
+            self.prewarmed_clean_surface = Some((id, tex));
+        }
+    }
+
+    pub fn step_zoom_in(&mut self) {
+        let (pw, ph) = self
+            .page_specs
+            .get(self.current_page as usize)
+            .copied()
+            .map(ViewportState::display_dimensions_pt)
+            .unwrap_or((595.0, 842.0));
+        let nz = (self.viewport.zoom * 1.18).clamp(0.05, 4.0);
+        self.viewport
+            .set_zoom_around_center(nz, self.last_canvas_size, pw, ph);
+        self.schedule_visible_page_jobs();
+    }
+
+    pub fn step_zoom_out(&mut self) {
+        let (pw, ph) = self
+            .page_specs
+            .get(self.current_page as usize)
+            .copied()
+            .map(ViewportState::display_dimensions_pt)
+            .unwrap_or((595.0, 842.0));
+        let nz = (self.viewport.zoom / 1.18).clamp(0.05, 4.0);
+        self.viewport
+            .set_zoom_around_center(nz, self.last_canvas_size, pw, ph);
+        self.schedule_visible_page_jobs();
+    }
+
+    pub fn format_top_bar_title(&self) -> String {
+        if self.session.is_some() {
+            // R2-U3: Truncate filename independently so `[已解密]` and `•` indicators never vanish!
+            let base = ellipsize_chars(&self.document_title, 28);
+            let dirty_dot = if self.has_unsaved_changes() { "  •" } else { "" };
+            let unlock_tag = if self.was_auto_unlocked { "  [已解密]" } else { "" };
+            format!("{base}{unlock_tag}{dirty_dot}")
+        } else {
+            "PDF 编辑器 · 纯本地双引擎".to_string()
+        }
+    }
+
+    pub fn has_inflight_png_exports(&self) -> bool {
+        self.inflight_png_exports.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn handle_dropped_file_path(&mut self, path: PathBuf) {
+        if self.has_blocking_modal() {
+            return;
+        }
+        self.request_open_document(PendingOpenRequest::DiskPath(path));
+    }
+
+    pub fn submit_password_modal(&mut self) -> Result<(), String> {
+        let Some(pw_state) = self.password_modal.take() else {
+            return Ok(());
+        };
+        self.open_pdf_bytes_with_baseline(
+            pw_state.display_name,
+            pw_state.path,
+            pw_state.raw_bytes,
+            Some(&pw_state.password_input),
+            pw_state.initial_fingerprint,
+        )
     }
 
     pub fn evaluate_close_request(&mut self, simulated_inflight_save: bool) -> CloseDecision {
         if self.allow_verified_close {
             return CloseDecision::AllowImmediateClose;
         }
-        if simulated_inflight_save || self.save_coordinator.has_inflight_saves() {
+        if simulated_inflight_save
+            || self.save_coordinator.has_inflight_saves()
+            || self.has_inflight_png_exports()
+        {
             return CloseDecision::WaitInflightSave;
         }
         if self.has_unsaved_changes() {
@@ -467,12 +683,9 @@ impl PdfEditorApp {
         revision: RevisionId,
         tex: egui::TextureHandle,
     ) {
-        if self.editor.active_block == Some(block_id) {
-            self.active_clean_surface = Some((block_id, revision, tex));
-            self.editor.notify_clean_surface_ready(block_id);
-        } else {
-            self.prewarmed_clean_surface = Some((block_id, revision, tex));
-        }
+        let expected_hash = self.expected_scan_params_hash_for_block(block_id);
+        let dpi_milli = self.current_dpi_bucket(1.25);
+        self.store_clean_surface_texture_checked(block_id, revision, dpi_milli, expected_hash, tex);
     }
 
     pub fn has_pinned_clean_surface_for_active_block(&self) -> bool {
@@ -480,13 +693,17 @@ impl PdfEditorApp {
             return false;
         };
         let rev = sess.current_revision();
-        self.active_clean_surface
+        let expected_hash = self.expected_scan_params_hash_for_block(active_id);
+        self.active_clean_surface.as_ref().is_some_and(|(id, _)| {
+            id.block_id == active_id && id.revision == rev && id.scan_params_hash == expected_hash
+        }) || self
+            .prewarmed_clean_surface
             .as_ref()
-            .is_some_and(|(bid, r, _)| *bid == active_id && *r == rev)
-            || self
-                .prewarmed_clean_surface
-                .as_ref()
-                .is_some_and(|(bid, r, _)| *bid == active_id && *r == rev)
+            .is_some_and(|(id, _)| {
+                id.block_id == active_id
+                    && id.revision == rev
+                    && id.scan_params_hash == expected_hash
+            })
     }
 
     fn clear_job_tracking_keys(&mut self, keys: impl IntoIterator<Item = JobKey>) {
@@ -656,42 +873,67 @@ impl PdfEditorApp {
             return;
         };
         let rev = sess.current_revision();
+        let dpi_milli = self.current_dpi_bucket(ppp);
 
-        if scan_params_override.is_none() {
-            if !is_hover_prewarm {
-                if self
-                    .active_clean_surface
-                    .as_ref()
-                    .is_some_and(|(bid, r, _)| *bid == block_id && *r == rev)
-                {
-                    self.editor.notify_clean_surface_ready(block_id);
-                    return;
+        let effective_scan_params = scan_params_override.or_else(|| {
+            if self.editor.active_block == Some(block_id) {
+                if self.editor.engine == BlockEngineKind::ScannedImage {
+                    Some(self.editor.draft_scan_params)
+                } else {
+                    None
                 }
-                if let Some((bid, r, tex)) = self.prewarmed_clean_surface.take() {
-                    if bid == block_id && r == rev {
-                        self.active_clean_surface = Some((bid, r, tex));
-                        self.editor.notify_clean_surface_ready(block_id);
+            } else {
+                sess.block(block_id)
+                    .filter(|b| b.engine == BlockEngineKind::ScannedImage)
+                    .map(|b| b.scan_params)
+            }
+        });
+        let scan_params_hash = effective_scan_params
+            .as_ref()
+            .map(hash_scan_repair_params)
+            .unwrap_or(0);
+
+        if !is_hover_prewarm {
+            if self.active_clean_surface.as_ref().is_some_and(|(id, _)| {
+                id.block_id == block_id
+                    && id.revision == rev
+                    && id.dpi_milli == dpi_milli
+                    && id.scan_params_hash == scan_params_hash
+            }) {
+                self.editor.notify_clean_surface_ready(block_id);
+                return;
+            }
+            if self
+                .prewarmed_clean_surface
+                .as_ref()
+                .is_some_and(|(id, _)| {
+                    id.block_id == block_id
+                        && id.revision == rev
+                        && id.scan_params_hash == scan_params_hash
+                })
+            {
+                if let Some((id, tex)) = self.prewarmed_clean_surface.take() {
+                    let exact_dpi = id.dpi_milli == dpi_milli;
+                    self.active_clean_surface = Some((id, tex));
+                    self.editor.notify_clean_surface_ready(block_id);
+                    if exact_dpi {
                         return;
                     }
                 }
-            } else if self
-                .prewarmed_clean_surface
-                .as_ref()
-                .is_some_and(|(bid, r, _)| *bid == block_id && *r == rev)
-            {
-                return;
             }
+        } else if self
+            .prewarmed_clean_surface
+            .as_ref()
+            .is_some_and(|(id, _)| {
+                id.block_id == block_id
+                    && id.revision == rev
+                    && id.dpi_milli == dpi_milli
+                    && id.scan_params_hash == scan_params_hash
+            })
+        {
+            return;
         }
 
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Some(p) = &scan_params_override {
-            p.mask_dilation_px.hash(&mut h);
-            p.protect_lines.hash(&mut h);
-            p.grain_seed.hash(&mut h);
-        }
-        let scan_params_hash = h.finish();
-
-        let dpi_milli = self.current_dpi_bucket(ppp);
         let key = JobKey {
             doc_id: sess.doc_id,
             revision: rev,
@@ -718,7 +960,7 @@ impl PdfEditorApp {
                 session: sess,
                 block_id,
                 dpi: dpi_milli as f32 / 1000.0,
-                scan_params_override,
+                scan_params_override: effective_scan_params,
             },
         });
     }
@@ -830,6 +1072,20 @@ impl PdfEditorApp {
                         }
                         self.latest_applied_save_seq = outcome.request_seq;
                         if let Some(sess) = &mut self.session {
+                            let overwrote_original = self
+                                .current_file_path
+                                .as_deref()
+                                .is_some_and(|cur| paths_refer_to_same_destination(cur, &path));
+                            if overwrote_original {
+                                self.durable_overwrite_confirmed = true;
+                            } else {
+                                // Saving to a new path via Save As produces a clean unencrypted/unsigned copy!
+                                self.was_auto_unlocked = false;
+                                self.has_digital_signature = false;
+                                self.confirmed_decrypted_overwrite = false;
+                                self.confirmed_signature_overwrite = false;
+                                self.durable_overwrite_confirmed = false;
+                            }
                             sess.mark_saved(outcome.saved_revision);
                             self.current_file_path = Some(path.clone());
                             self.file_baseline = Some(outcome.new_fingerprint);
@@ -889,6 +1145,10 @@ impl PdfEditorApp {
                                 }
                             }
                         }
+                        if !self.durable_overwrite_confirmed {
+                            self.confirmed_decrypted_overwrite = false;
+                            self.confirmed_signature_overwrite = false;
+                        }
                         self.status_banner = Some(format!("⚠ 保存失败：{err}"));
                         self.show_close_modal = false;
                     }
@@ -908,15 +1168,28 @@ impl PdfEditorApp {
         for job in completed {
             match (job.key.kind, job.payload) {
                 (
-                    JobKind::CleanEditingSurface { block_id, .. },
+                    JobKind::CleanEditingSurface {
+                        block_id,
+                        dpi_milli,
+                        scan_params_hash,
+                    },
                     WorkerResultPayload::Bitmap(bmp),
                 ) => {
                     let tex = bitmap_to_texture(
                         ctx,
-                        &format!("clean_b{}_r{}", block_id.0, job.key.revision.0),
+                        &format!(
+                            "clean_b{}_r{}_{}",
+                            block_id.0, job.key.revision.0, scan_params_hash
+                        ),
                         &bmp,
                     );
-                    self.store_clean_surface_texture(block_id, job.key.revision, tex);
+                    self.store_clean_surface_texture_checked(
+                        block_id,
+                        job.key.revision,
+                        dpi_milli,
+                        scan_params_hash,
+                        tex,
+                    );
                 }
                 (
                     JobKind::ThumbnailRender { .. },
@@ -1148,7 +1421,7 @@ impl PdfEditorApp {
         {
             return;
         }
-        // B5: Protect originally encrypted PDFs from unintended decrypted overwrite on Ctrl+S!
+        // B5 + R2-B2: Chain independent confirmations for encryption removal AND digital signature invalidation!
         if self.requires_unencrypted_overwrite_confirmation(&dest) {
             self.show_unencrypted_overwrite_modal = Some(SignatureConfirmState {
                 dest,
@@ -1158,7 +1431,7 @@ impl PdfEditorApp {
             });
             return;
         }
-        if self.has_digital_signature && self.current_file_path.as_ref() == Some(&dest) {
+        if self.requires_signature_overwrite_confirmation(&dest) {
             self.show_signature_confirm_modal = Some(SignatureConfirmState {
                 dest,
                 doc_id: sess.doc_id,
@@ -1187,8 +1460,12 @@ impl PdfEditorApp {
         open_after: Option<PendingOpenRequest>,
         ctx: egui::Context,
     ) {
-        // Keep external-modification baseline check whenever writing back to `current_file_path` (even via Save As)!
-        let baseline = if self.current_file_path.as_ref() == Some(&dest) {
+        // Keep external-modification baseline check whenever writing back to `current_file_path` (including case-insensitive aliases)!
+        let baseline = if self
+            .current_file_path
+            .as_deref()
+            .is_some_and(|cur| paths_refer_to_same_destination(cur, &dest))
+        {
             self.file_baseline
         } else {
             None
@@ -1257,33 +1534,24 @@ impl PdfEditorApp {
         let page = self.current_page;
         let extra_fonts = self.assets.fonts_dir.clone();
         let tx = self.png_tx.clone();
+        let inflight = self.inflight_png_exports.clone();
+        inflight.fetch_add(1, Ordering::SeqCst);
         let ctx_cl = ctx.clone();
-        self.status_banner = Some("正在后台渲染并导出高清 PNG 图片…".into());
+        self.status_banner = Some("正在后台渲染并原子导出高清 PNG 图片…".into());
 
         thread::spawn(move || {
             let mut worker_cat =
                 FontCatalog::load_essential_system_fonts(extra_fonts.as_deref());
-            let res = PageRenderer::export_page_png_bytes(&sess_snapshot, rev, page, 200.0, &mut worker_cat)
-                .and_then(|png| {
-                    let parent = dest
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    let tmp = parent.join(format!(
-                        ".png_export_{}.tmp",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0)
-                    ));
-                    fs::write(&tmp, png).map_err(PdfCoreError::Io)?;
-                    if let Err(_e) = fs::rename(&tmp, &dest) {
-                        fs::copy(&tmp, &dest).map_err(PdfCoreError::Io)?;
-                        let _ = fs::remove_file(&tmp);
-                    }
-                    Ok(())
-                })
-                .map_err(|e| e.to_string());
+            let res = PageRenderer::export_page_png_bytes(
+                &sess_snapshot,
+                rev,
+                page,
+                200.0,
+                &mut worker_cat,
+            )
+            .and_then(|png| atomic_write_bytes_to_path(&dest, &png))
+            .map_err(|e| e.to_string());
+            inflight.fetch_sub(1, Ordering::SeqCst);
             let _ = tx.send(AsyncPngExportMessage::Completed {
                 path: dest,
                 result: res,
@@ -1294,7 +1562,21 @@ impl PdfEditorApp {
 
     fn perform_undo(&mut self) {
         if self.editor.is_active() {
-            self.editor.undo_draft(&mut self.catalog);
+            let prev_scan = self.editor.draft_scan_params;
+            if self.editor.undo_draft(&mut self.catalog)
+                && self.editor.engine == BlockEngineKind::ScannedImage
+                && self.editor.draft_scan_params != prev_scan
+            {
+                if let Some(bid) = self.editor.active_block {
+                    self.request_clean_surface_with_params(
+                        bid,
+                        self.editor.page_index,
+                        false,
+                        1.25,
+                        Some(self.editor.draft_scan_params),
+                    );
+                }
+            }
         } else if let Some(sess) = &mut self.session {
             if sess.undo().is_some() {
                 self.on_revision_changed();
@@ -1304,7 +1586,21 @@ impl PdfEditorApp {
 
     fn perform_redo(&mut self) {
         if self.editor.is_active() {
-            self.editor.redo_draft(&mut self.catalog);
+            let prev_scan = self.editor.draft_scan_params;
+            if self.editor.redo_draft(&mut self.catalog)
+                && self.editor.engine == BlockEngineKind::ScannedImage
+                && self.editor.draft_scan_params != prev_scan
+            {
+                if let Some(bid) = self.editor.active_block {
+                    self.request_clean_surface_with_params(
+                        bid,
+                        self.editor.page_index,
+                        false,
+                        1.25,
+                        Some(self.editor.draft_scan_params),
+                    );
+                }
+            }
         } else if let Some(sess) = &mut self.session {
             if sess.redo().is_some() {
                 self.on_revision_changed();
@@ -1394,7 +1690,7 @@ impl PdfEditorApp {
                     } else {
                         "PDF 编辑器 · 纯本地双引擎".to_string()
                     };
-                    let display_title = ellipsize_chars(&full_title, 36);
+                    let display_title = self.format_top_bar_title();
                     ui.add_space((ui.available_width() * 0.14).clamp(6.0, 180.0));
                     ui.label(
                         egui::RichText::new(display_title)
@@ -1551,8 +1847,12 @@ impl PdfEditorApp {
                         } else {
                             "双击空白处可插入新段落 · 或使用顶部「框选修复」选区识别".to_string()
                         };
+                        let reserved_right_px = 276.0f32;
+                        let cap_budget_chars = (((ui.available_width() - reserved_right_px) / 13.0)
+                            .floor() as usize)
+                            .clamp(10, 64);
                         ui.label(
-                            egui::RichText::new(cap_text)
+                            egui::RichText::new(ellipsize_chars(&cap_text, cap_budget_chars))
                                 .size(12.0)
                                 .color(self.tokens.text_muted),
                         );
@@ -1565,14 +1865,20 @@ impl PdfEditorApp {
                     }
 
                     if let Some(msg) = &self.status_banner {
-                        ui.separator();
-                        let short_msg = ellipsize_chars(msg, 48);
-                        ui.label(
-                            egui::RichText::new(short_msg)
-                                .size(12.0)
-                                .color(self.tokens.vector_accent),
-                        )
-                        .on_hover_text(msg);
+                        let reserved_right_px = if self.session.is_some() { 276.0 } else { 16.0 };
+                        let banner_budget_chars =
+                            (((ui.available_width() - reserved_right_px) / 13.0).floor() as usize)
+                                .min(56);
+                        if banner_budget_chars >= 6 {
+                            ui.separator();
+                            let short_msg = ellipsize_chars(msg, banner_budget_chars);
+                            ui.label(
+                                egui::RichText::new(short_msg)
+                                    .size(12.0)
+                                    .color(self.tokens.accent_text),
+                            )
+                            .on_hover_text(msg);
+                        }
                     }
 
                     if self.session.is_some() {
@@ -1603,9 +1909,7 @@ impl PdfEditorApp {
                                 self.schedule_visible_page_jobs();
                             }
                             if ui.button("+").on_hover_text("围绕中心放大视图").clicked() {
-                                let nz = (self.viewport.zoom * 1.18).clamp(0.35, 4.0);
-                                self.viewport.set_zoom_around_center(nz, csize, pw, ph);
-                                self.schedule_visible_page_jobs();
+                                self.step_zoom_in();
                             }
                             if ui
                                 .button(format!("{:.0}%", self.viewport.zoom * 100.0))
@@ -1616,9 +1920,7 @@ impl PdfEditorApp {
                                 self.schedule_visible_page_jobs();
                             }
                             if ui.button("−").on_hover_text("围绕中心缩小视图").clicked() {
-                                let nz = (self.viewport.zoom / 1.18).clamp(0.35, 4.0);
-                                self.viewport.set_zoom_around_center(nz, csize, pw, ph);
-                                self.schedule_visible_page_jobs();
+                                self.step_zoom_out();
                             }
                         });
                     }
@@ -1732,7 +2034,7 @@ impl PdfEditorApp {
                                 egui::RichText::new(format!("{}", p + 1))
                                     .size(12.0)
                                     .color(if is_cur {
-                                        self.tokens.vector_accent
+                                        self.tokens.accent_text
                                     } else {
                                         self.tokens.text_muted
                                     }),
@@ -1927,6 +2229,9 @@ impl PdfEditorApp {
     }
 
     fn render_floating_tool_pill(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
+        if self.has_blocking_modal() {
+            return;
+        }
         let pos = egui::pos2(canvas_rect.center().x, canvas_rect.min.y + 10.0);
         let pill_frame = egui::Frame::NONE
             .fill(self.tokens.surface_elevated)
@@ -2034,46 +2339,62 @@ impl PdfEditorApp {
     }
 
     fn render_modals_and_drop_overlay(&mut self, ctx: &egui::Context) {
-        // 1. Drag-and-drop file handling anywhere in window (routed through unsaved-work guard — fixes B6!)
-        let (hovered_files, dropped_files) = ctx.input(|i| {
-            (
-                !i.raw.hovered_files.is_empty(),
-                i.raw.dropped_files.clone(),
-            )
-        });
-        if hovered_files {
+        let modal_active = self.has_blocking_modal();
+        if modal_active {
+            // R2-M2: Paint a true modal backdrop scrim blocking visual & pointer distractions!
             let screen = ctx.content_rect();
-            let painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Tooltip,
-                egui::Id::unique("pdf_drop_overlay"),
+            let scrim = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("pdf_modal_scrim"),
             ));
-            painter.rect_filled(
+            scrim.rect_filled(
                 screen,
                 egui::CornerRadius::ZERO,
-                egui::Color32::from_rgba_unmultiplied(0x12, 0x18, 0x26, 175),
+                egui::Color32::from_rgba_unmultiplied(0x0B, 0x0F, 0x19, 130),
             );
-            painter.rect_stroke(
-                screen.shrink(20.0),
-                egui::CornerRadius::same(14),
-                egui::Stroke::new(2.5, self.tokens.vector_accent),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                screen.center(),
-                egui::Align2::CENTER_CENTER,
-                "松开鼠标即可在本地打开此 PDF 文档",
-                egui::FontId::new(20.0, egui::FontFamily::Proportional),
-                egui::Color32::WHITE,
-            );
-        }
-        for f in dropped_files {
-            self.request_open_document(PendingOpenRequest::DiskPath(f.path().to_path_buf()));
-            break;
+        } else {
+            // 1. Drag-and-drop file handling ONLY when no blocking modal is open (fixes B6 & R2-M2!)
+            let (hovered_files, dropped_files) = ctx.input(|i| {
+                (
+                    !i.raw.hovered_files.is_empty(),
+                    i.raw.dropped_files.clone(),
+                )
+            });
+            if hovered_files {
+                let screen = ctx.content_rect();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::unique("pdf_drop_overlay"),
+                ));
+                painter.rect_filled(
+                    screen,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_rgba_unmultiplied(0x12, 0x18, 0x26, 175),
+                );
+                painter.rect_stroke(
+                    screen.shrink(20.0),
+                    egui::CornerRadius::same(14),
+                    egui::Stroke::new(2.5, self.tokens.vector_accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    screen.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "松开鼠标即可在本地打开此 PDF 文档",
+                    egui::FontId::new(20.0, egui::FontFamily::Proportional),
+                    egui::Color32::WHITE,
+                );
+            }
+            for f in dropped_files {
+                self.handle_dropped_file_path(f.path().to_path_buf());
+                break;
+            }
         }
 
         // 2. B6: Unsaved changes confirmation modal before opening/replacing document
         if let Some(pending_open) = self.pending_open_modal.clone() {
             egui::Window::new("打开新文档前是否保存修改")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2100,10 +2421,11 @@ impl PdfEditorApp {
         }
 
         // 3. Password prompt modal for user-password encrypted PDFs
-        let mut submit_pw: Option<(String, Option<PathBuf>, Vec<u8>, String)> = None;
+        let mut submit_pw = false;
         let mut cancel_pw = false;
         if let Some(pw_state) = &mut self.password_modal {
             egui::Window::new("受密码保护的 PDF 文档")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2135,12 +2457,7 @@ impl PdfEditorApp {
                         let enter_hit =
                             edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui.button("解锁并打开").clicked() || enter_hit {
-                            submit_pw = Some((
-                                pw_state.display_name.clone(),
-                                pw_state.path.clone(),
-                                pw_state.raw_bytes.clone(),
-                                pw_state.password_input.clone(),
-                            ));
+                            submit_pw = true;
                         }
                         if ui.button("取消").clicked() {
                             cancel_pw = true;
@@ -2150,13 +2467,14 @@ impl PdfEditorApp {
         }
         if cancel_pw {
             self.password_modal = None;
-        } else if let Some((name, path, bytes, pw)) = submit_pw {
-            let _ = self.open_pdf_bytes(name, path, bytes, Some(&pw));
+        } else if submit_pw {
+            let _ = self.submit_password_modal();
         }
 
-        // 4. R2-N1: Digital signature overwrite confirmation modal preserving full continuation!
+        // 4. R2-N1 & R2-B2: Digital signature overwrite confirmation modal preserving full continuation!
         if let Some(sig_confirm) = self.show_signature_confirm_modal.clone() {
             egui::Window::new("数字签名失效确认")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2167,6 +2485,9 @@ impl PdfEditorApp {
                     ui.horizontal(|ui| {
                         if ui.button("另存为新文件…").clicked() {
                             self.show_signature_confirm_modal = None;
+                            if !self.durable_overwrite_confirmed {
+                                self.confirmed_decrypted_overwrite = false;
+                            }
                             self.trigger_save(
                                 true,
                                 sig_confirm.close_after,
@@ -2176,6 +2497,7 @@ impl PdfEditorApp {
                         }
                         if ui.button("确认覆盖保存").clicked() {
                             self.show_signature_confirm_modal = None;
+                            self.confirmed_signature_overwrite = true;
                             if let Some(sess) = self
                                 .session
                                 .clone()
@@ -2193,19 +2515,24 @@ impl PdfEditorApp {
                         }
                         if ui.button("取消").clicked() {
                             self.show_signature_confirm_modal = None;
+                            if !self.durable_overwrite_confirmed {
+                                self.confirmed_decrypted_overwrite = false;
+                                self.confirmed_signature_overwrite = false;
+                            }
                         }
                     });
                 });
         }
 
-        // 4b. B5: Encrypted-original unencrypted overwrite confirmation modal
+        // 4b. B5 & R2-B2: Encrypted-original unencrypted overwrite confirmation modal (chains into signature modal if also signed!)
         if let Some(enc_confirm) = self.show_unencrypted_overwrite_modal.clone() {
             egui::Window::new("加密文档保存保护")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("原 PDF 受密码加密保护。保存修改后的文档将输出为无密码的标准 PDF。");
+                    ui.label("原 PDF 受密码加密或权限保护。保存修改后的文档将输出为无密码的标准 PDF。");
                     ui.label("建议选择「另存为新文件」保留原始加密文件，或确认移除密码覆盖原文件：");
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -2221,7 +2548,9 @@ impl PdfEditorApp {
                         if ui.button("确认无密码覆盖原文件").clicked() {
                             self.show_unencrypted_overwrite_modal = None;
                             self.confirmed_decrypted_overwrite = true;
-                            if let Some(sess) = self
+                            if self.requires_signature_overwrite_confirmation(&enc_confirm.dest) {
+                                self.show_signature_confirm_modal = Some(enc_confirm);
+                            } else if let Some(sess) = self
                                 .session
                                 .clone()
                                 .filter(|s| s.doc_id == enc_confirm.doc_id)
@@ -2243,13 +2572,13 @@ impl PdfEditorApp {
                 });
         }
 
-        // 5. Unsaved changes / in-flight save close protection
+        // 5. Unsaved changes / in-flight save or PNG export close protection
         if ctx.input(|i| i.viewport().close_requested()) {
             match self.evaluate_close_request(false) {
                 CloseDecision::AllowImmediateClose => {}
                 CloseDecision::WaitInflightSave => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.status_banner = Some("正在完成文件落盘保存，请稍候…".into());
+                    self.status_banner = Some("正在完成文件落盘保存/导出，请稍候…".into());
                 }
                 CloseDecision::PromptUnsavedChanges => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2260,6 +2589,7 @@ impl PdfEditorApp {
 
         if self.show_close_modal {
             egui::Window::new("尚未保存修改")
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2338,16 +2668,20 @@ impl eframe::App for PdfEditorApp {
             }
         }
 
-        self.render_top_command_bar(ui);
-        self.render_bottom_status_bar(ui);
-        self.render_thumbnail_rail(ui);
+        ui.add_enabled_ui(!modal_open, |ui| {
+            self.render_top_command_bar(ui);
+            self.render_bottom_status_bar(ui);
+            self.render_thumbnail_rail(ui);
+        });
 
         let central_frame = egui::Frame::NONE.fill(self.tokens.canvas_backdrop);
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| {
                 if self.session.is_none() {
-                    self.render_welcome_screen(ui);
+                    ui.add_enabled_ui(!modal_open, |ui| {
+                        self.render_welcome_screen(ui);
+                    });
                 } else {
                     let canvas_rect = ui.available_rect_before_wrap();
                     self.last_canvas_size = canvas_rect.size();
@@ -2424,13 +2758,21 @@ impl eframe::App for PdfEditorApp {
                     let active_clean_tex = self
                         .active_clean_surface
                         .as_ref()
-                        .filter(|(_, r, _)| *r == rev)
-                        .map(|(bid, _, t)| (*bid, t));
+                        .filter(|(id, _)| {
+                            id.revision == rev
+                                && id.scan_params_hash
+                                    == self.expected_scan_params_hash_for_block(id.block_id)
+                        })
+                        .map(|(id, t)| (id.block_id, t));
                     let prewarmed_clean_tex = self
                         .prewarmed_clean_surface
                         .as_ref()
-                        .filter(|(_, r, _)| *r == rev)
-                        .map(|(bid, _, t)| (*bid, t));
+                        .filter(|(id, _)| {
+                            id.revision == rev
+                                && id.scan_params_hash
+                                    == self.expected_scan_params_hash_for_block(id.block_id)
+                        })
+                        .map(|(id, t)| (id.block_id, t));
 
                     let input_blocked = self.has_blocking_modal();
                     let canvas_events = {
@@ -2919,7 +3261,7 @@ mod tests {
         assert!(
             app.active_clean_surface
                 .as_ref()
-                .is_some_and(|(id, _, _)| *id == bid_a),
+                .is_some_and(|(id, _)| id.block_id == bid_a),
             "R2-M4 failure: prewarmed surface A was not promoted to pinned active slot on click!"
         );
         app.editor
@@ -3283,6 +3625,7 @@ mod tests {
         app.password_modal = Some(PasswordModalState {
             display_name: "Encrypted.pdf".into(),
             path: None,
+            initial_fingerprint: None,
             raw_bytes: Vec::new(),
             password_input: String::new(),
             error_msg: None,
@@ -3313,5 +3656,214 @@ mod tests {
             app.requires_unencrypted_overwrite_confirmation(Path::new("SecretContract.pdf")),
             "B5 failure: overwriting an encrypted original PDF with decrypted output did not require confirmation!"
         );
+    }
+
+    #[test]
+    fn test_r2_desktop_chained_overwrite_modals_stale_scan_params_and_zoom_floor() {
+        let mut app = PdfEditorApp::new_headless();
+        let elec = crate::samples::generate_electronic_contract_sample(&mut app.catalog);
+        app.open_pdf_bytes(
+            "超长文件名用于验证顶部标题栏截断时不会丢失已解密与未保存圆点标记合同文档测试.pdf".into(),
+            Some(PathBuf::from("SignedAndEncrypted.pdf")),
+            elec,
+            None,
+        )
+        .unwrap();
+
+        // 1. R2-U1: Zooming out from 10% via `step_zoom_out()` (`−` button) MUST reduce zoom below 10%, never jump up to 35%!
+        app.viewport.zoom = 0.10;
+        app.step_zoom_out();
+        assert!(
+            app.viewport.zoom < 0.095,
+            "R2-U1 failure: zooming out from 10% via − button jumped to {}!",
+            app.viewport.zoom
+        );
+
+        // 2. R2-U3: Long document titles MUST preserve `[已解密]` and `•` indicators after truncation!
+        app.was_auto_unlocked = true;
+        let bid0 = app.session.as_ref().unwrap().blocks_on_page(0)[0].id;
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid0, &mut app.catalog);
+        app.editor
+            .handle_text_insert("x", 1.0, &mut app.catalog);
+        let top_title = app.format_top_bar_title();
+        assert!(
+            top_title.contains("[已解密]") && top_title.contains('•'),
+            "R2-U3 failure: truncated title lost `[已解密]` or dirty `•` indicator: {top_title}"
+        );
+        app.editor.cancel_draft();
+
+        // 3. R2-B2: Document that is BOTH encrypted AND digitally signed MUST require BOTH confirmations (including case-insensitive Windows paths)!
+        app.has_digital_signature = true;
+        let dest = PathBuf::from("signedandencrypted.PDF");
+        assert!(app.requires_unencrypted_overwrite_confirmation(&dest));
+        app.confirmed_decrypted_overwrite = true;
+        assert!(
+            app.requires_signature_overwrite_confirmation(&dest),
+            "R2-B2 failure: accepting encryption overwrite bypassed digital-signature overwrite confirmation!"
+        );
+
+        // 4. R2-M1: Stale `CleanEditingSurface` completion with outdated `scan_params_hash` MUST be rejected,
+        // matching hash accepted, and `perform_undo()` restoring previous scan params MUST invalidate mismatched surface!
+        let bid = app.session.as_ref().unwrap().blocks_on_page(0)[0].id;
+        let rev = app.session.as_ref().unwrap().current_revision();
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid, &mut app.catalog);
+        app.editor.engine = BlockEngineKind::ScannedImage;
+        let old_params = app.editor.draft_scan_params;
+        let old_hash = hash_scan_repair_params(&old_params);
+        let new_params = ScanRepairParams {
+            mask_dilation_px: 6,
+            protect_lines: !old_params.protect_lines,
+            ..old_params
+        };
+        app.editor.apply_toolbar_action(
+            crate::floating_toolbar::ToolbarAction::UpdateScanParams(new_params),
+            app.session.as_mut().unwrap(),
+            &mut app.catalog,
+        );
+        let new_hash = hash_scan_repair_params(&new_params);
+        let ctx = egui::Context::default();
+        let dummy = egui::ColorImage::filled([8, 8], egui::Color32::WHITE);
+        let stale_tex = ctx.load_texture("stale_scan", dummy.clone(), egui::TextureOptions::LINEAR);
+        app.store_clean_surface_texture_checked(bid, rev, 72_000, old_hash, stale_tex);
+        assert!(
+            app.active_clean_surface.is_none(),
+            "R2-M1 failure: stale CleanEditingSurface with outdated scan_params_hash overwrote active surface!"
+        );
+        let fresh_tex = ctx.load_texture("fresh_scan", dummy, egui::TextureOptions::LINEAR);
+        app.store_clean_surface_texture_checked(bid, rev, 72_000, new_hash, fresh_tex);
+        assert!(app.has_pinned_clean_surface_for_active_block());
+        app.perform_undo();
+        assert_eq!(app.editor.draft_scan_params, old_params);
+        assert!(
+            !app.has_pinned_clean_surface_for_active_block(),
+            "R2-M1 failure: undo_draft restored scan params without invalidating mismatched clean surface!"
+        );
+        app.editor.cancel_draft();
+
+        // 5. R2-M3: In-flight PNG export MUST block immediate window close, and atomic PNG helper works cleanly!
+        app.inflight_png_exports.store(1, Ordering::SeqCst);
+        assert_eq!(
+            app.evaluate_close_request(false),
+            CloseDecision::WaitInflightSave,
+            "R2-M3 failure: window close did not wait for in-flight PNG export!"
+        );
+        app.inflight_png_exports.store(0, Ordering::SeqCst);
+        let bad_png_dest = PathBuf::from("Z:\\nonexistent_dir_r2_m3_999999\\out.png");
+        assert!(atomic_write_bytes_to_path(&bad_png_dest, b"PNGDATA").is_err());
+
+        // 6. R2-M4: Password dialog MUST preserve initial on-disk fingerprint captured when bytes were first read!
+        let tmp_dir = std::env::temp_dir().join(format!("pdf_r2_m4_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let pw_pdf_path = tmp_dir.join("pw_race.pdf");
+        let mut pw_doc = lopdf::Document::load_mem(
+            &crate::samples::generate_electronic_contract_sample(&mut app.catalog),
+        )
+        .unwrap();
+        pw_doc.trailer.set(
+            "ID",
+            vec![
+                lopdf::Object::String(b"abcdef0123456789".to_vec(), lopdf::StringFormat::Literal),
+                lopdf::Object::String(b"abcdef0123456789".to_vec(), lopdf::StringFormat::Literal),
+            ],
+        );
+        let pw_enc = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+            document: &pw_doc,
+            owner_password: "owner-pw",
+            user_password: "user-pw",
+            key_length: 128,
+            permissions: lopdf::Permissions::PRINTABLE,
+        })
+        .unwrap();
+        pw_doc.encrypt(&pw_enc).unwrap();
+        let mut pw_bytes = Vec::new();
+        pw_doc.save_to(&mut pw_bytes).unwrap();
+        fs::write(&pw_pdf_path, &pw_bytes).unwrap();
+        let orig_fp = FileFingerprint::from_path(&pw_pdf_path).unwrap();
+
+        assert!(app.open_pdf_from_disk(&pw_pdf_path).is_err());
+        assert!(app.password_modal.is_some());
+        // External modification happens while password dialog is open!
+        let mut newer_disk = pw_bytes.clone();
+        newer_disk.extend_from_slice(b"\n% externally appended revision\n");
+        fs::write(&pw_pdf_path, &newer_disk).unwrap();
+        let newer_fp = FileFingerprint::from_path(&pw_pdf_path).unwrap();
+        assert_ne!(orig_fp, newer_fp);
+
+        // User submits password for the originally read bytes
+        app.password_modal.as_mut().unwrap().password_input = "user-pw".to_string();
+        app.submit_password_modal().unwrap();
+        let captured_baseline = app.file_baseline;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert_eq!(
+            captured_baseline,
+            Some(orig_fp),
+            "R2-M4 failure: password dialog captured newer external disk fingerprint {:?} instead of original read fingerprint {:?}!",
+            captured_baseline,
+            orig_fp
+        );
+
+        // 6b. R2-M2: Full UI frame while `password_modal` is active MUST ignore dropped files and keystrokes!
+        app.password_modal = Some(PasswordModalState {
+            display_name: "ModalGuard.pdf".into(),
+            path: None,
+            initial_fingerprint: None,
+            raw_bytes: Vec::new(),
+            password_input: String::new(),
+            error_msg: None,
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            self_render_modals_only_or_full_ui(&mut app, ui);
+        });
+        app.handle_dropped_file_path(PathBuf::from("IntruderDrop.pdf"));
+        assert!(
+            app.pending_open_modal.is_none() && app.document_title != "IntruderDrop.pdf",
+            "R2-M2 failure: dropped file bypassed active password modal!"
+        );
+        app.password_modal = None;
+
+        // 7. R2-M7: Multiline manual OCR font size estimator on a 45pt box with 3 lines of ~12pt height MUST estimate <= 13.5pt (not 20pt)!
+        let est_3line_fs =
+            crate::scheduler::estimate_ocr_font_size_pt(45.0, &[12.0, 11.8, 12.2]);
+        assert!(
+            est_3line_fs <= 13.5,
+            "R2-M7 failure: 3-line 45pt OCR box estimated oversized font {}pt instead of ~10..12pt!",
+            est_3line_fs
+        );
+
+        // 8. R2-U2: Soft-wrap boundary caret affinity MUST distinguish End of line 0 vs Home of line 1!
+        app.editor.begin_provisional_insert(
+            0,
+            RectPt::new(80.0, 100.0, 150.0, 180.0),
+            &mut app.catalog,
+        );
+        app.editor.handle_text_insert(
+            "这是一段会自动软换行到第二行的中文测试文字内容",
+            1.0,
+            &mut app.catalog,
+        );
+        assert!(
+            app.editor.current_layout().unwrap().lines.len() >= 2,
+            "Expected soft-wrapped multiline layout"
+        );
+        // Move to start, then press End -> should stay visually on line 0 (`line_index == 0`)!
+        app.editor.caret_byte = 0;
+        app.editor.handle_key_press(
+            egui::Key::End,
+            egui::Modifiers::NONE,
+            app.session.as_mut().unwrap(),
+            &mut app.catalog,
+        );
+        assert_eq!(
+            app.editor.current_caret_stop().line_index,
+            0,
+            "R2-U2 failure: pressing End on soft-wrapped line 0 jumped caret visually to line 1!"
+        );
+    }
+
+    fn self_render_modals_only_or_full_ui(app: &mut PdfEditorApp, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        app.render_modals_and_drop_overlay(&ctx);
     }
 }

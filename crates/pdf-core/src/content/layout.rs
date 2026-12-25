@@ -24,7 +24,21 @@ struct AssembledLine {
     is_clipping: bool,
     is_invisible_ocr: bool,
     is_skewed: bool,
+    stream_id: lopdf::ObjectId,
+    top_stream_slot: usize,
     invocation_path: Vec<FormInvocation>,
+}
+
+/// Allows paragraphs/lines split across distinct `/Contents [s1, s2]` streams (`s1 != s2`) to merge
+/// naturally, while preventing two separate invocations of the SAME repeated stream (`s1 == s2`, `slot_a != slot_b`)
+/// from merging across occurrences (fixes M2 & R2-B3 simultaneously).
+fn same_or_distinct_stream_invocation(
+    sid_a: lopdf::ObjectId,
+    slot_a: usize,
+    sid_b: lopdf::ObjectId,
+    slot_b: usize,
+) -> bool {
+    sid_a != sid_b || slot_a == slot_b
 }
 
 fn is_cjk_char(c: char) -> bool {
@@ -73,13 +87,22 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
         let placed = if let Some(last_run) = runs.last_mut() {
             let prev = last_run.last().unwrap();
             let prev_non_horiz = is_non_horizontal_or_unverified(prev);
+            let compat_slot = same_or_distinct_stream_invocation(
+                g.stream_id,
+                g.top_stream_slot,
+                prev.stream_id,
+                prev.top_stream_slot,
+            );
             if g.unicode.is_empty() {
-                g.render_mode == prev.render_mode && g.invocation_path == prev.invocation_path
+                g.render_mode == prev.render_mode
+                    && compat_slot
+                    && g.invocation_path == prev.invocation_path
             } else if g_non_horiz && prev_non_horiz {
                 // Group contiguous rotated run glyphs emitted sequentially
                 let dist = (g.page_quad.points[0].x - prev.page_quad.points[0].x)
                     .hypot(g.page_quad.points[0].y - prev.page_quad.points[0].y);
                 g.render_mode == prev.render_mode
+                    && compat_slot
                     && g.invocation_path == prev.invocation_path
                     && dist <= prev.font_size_pt * 3.0
             } else if !g_non_horiz && !prev_non_horiz {
@@ -89,6 +112,7 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
                 let gx = g.page_quad.bounding_rect().x0;
                 dy <= tol_y
                     && g.render_mode == prev.render_mode
+                    && compat_slot
                     && g.invocation_path == prev.invocation_path
                     && gx >= prev_r - prev.font_size_pt * 0.30
                     && (gx - prev_r) <= prev.font_size_pt * 2.8
@@ -138,6 +162,12 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
                 !prev_non_horiz
                     && (ry - py).abs() <= tol_y
                     && run[0].render_mode == prev.render_mode
+                    && same_or_distinct_stream_invocation(
+                        run[0].stream_id,
+                        run[0].top_stream_slot,
+                        prev.stream_id,
+                        prev.top_stream_slot,
+                    )
                     && run[0].invocation_path == prev.invocation_path
                     && h_gap >= -prev.font_size_pt * 0.25
                     && h_gap <= prev.font_size_pt * 2.8
@@ -176,6 +206,8 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
             is_clipping: grp.iter().any(|g| g.is_clipping()),
             is_invisible_ocr: grp.iter().all(|g| g.is_invisible_ocr()),
             is_skewed,
+            stream_id: dom.stream_id,
+            top_stream_slot: dom.top_stream_slot,
             invocation_path: dom.invocation_path.clone(),
             bounds,
             glyphs: grp,
@@ -247,6 +279,12 @@ fn should_merge_lines(
     if prev.is_clipping != cand.is_clipping
         || prev.is_invisible_ocr != cand.is_invisible_ocr
         || prev.is_skewed != cand.is_skewed
+        || !same_or_distinct_stream_invocation(
+            prev.stream_id,
+            prev.top_stream_slot,
+            cand.stream_id,
+            cand.top_stream_slot,
+        )
         || prev.invocation_path != cand.invocation_path
     {
         return false;
@@ -490,6 +528,9 @@ pub fn reconstruct_paragraphs(
         let is_clip = grp.iter().any(|l| l.is_clipping);
         let is_skew = grp.iter().any(|l| l.is_skewed);
         let is_hidden_ocr = grp.iter().all(|l| l.is_invisible_ocr);
+        let all_verified_unicode = grp
+            .iter()
+            .all(|l| l.glyphs.iter().all(|g| g.has_verified_unicode));
         let over_img = overlaps_raster_image(&bounds, &page.images);
 
         let (engine, capability, source) = if is_clip {
@@ -504,7 +545,7 @@ pub fn reconstruct_paragraphs(
                     original_char_quads,
                 },
             )
-        } else if is_hidden_ocr && over_img {
+        } else if is_hidden_ocr && over_img && all_verified_unicode {
             (
                 BlockEngineKind::ScannedImage,
                 EditCapability::ScanEditable,

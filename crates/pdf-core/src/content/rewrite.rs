@@ -59,7 +59,12 @@ fn attach_font_bindings_to_form_stream(
     }
 }
 
-fn ensure_page_owns_top_stream(doc: &mut Document, page_id: ObjectId, stream_id: ObjectId) -> ObjectId {
+fn ensure_page_owns_top_stream_slot(
+    doc: &mut Document,
+    page_id: ObjectId,
+    top_slot: usize,
+    stream_id: ObjectId,
+) -> ObjectId {
     let mut ref_count = 0usize;
     for (_, pid) in doc.get_pages() {
         for sid in get_page_content_stream_ids(doc, pid) {
@@ -71,15 +76,19 @@ fn ensure_page_owns_top_stream(doc: &mut Document, page_id: ObjectId, stream_id:
     if ref_count <= 1 {
         return stream_id;
     }
-    let page_streams = get_page_content_stream_ids(doc, page_id);
+    let mut page_streams = get_page_content_stream_ids(doc, page_id);
     let Some(cloned_obj) = doc.get_object(stream_id).ok().cloned() else {
         return stream_id;
     };
     let new_sid = doc.add_object(cloned_obj);
-    let rewritten_refs: Vec<Object> = page_streams
-        .into_iter()
-        .map(|sid| Object::Reference(if sid == stream_id { new_sid } else { sid }))
-        .collect();
+    // R2-B3: Replace strictly `top_slot` so repeated occurrences of `stream_id` at other slots on
+    // the same page (as well as sibling pages) remain 100% untouched!
+    if let Some(slot_ref) = page_streams.get_mut(top_slot) {
+        if *slot_ref == stream_id {
+            *slot_ref = new_sid;
+        }
+    }
+    let rewritten_refs: Vec<Object> = page_streams.into_iter().map(Object::Reference).collect();
     if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
         if rewritten_refs.len() == 1 {
             page_dict.set("Contents", rewritten_refs.into_iter().next().unwrap());
@@ -90,17 +99,18 @@ fn ensure_page_owns_top_stream(doc: &mut Document, page_id: ObjectId, stream_id:
     new_sid
 }
 
-fn resolve_owned_top_stream(
+fn resolve_owned_top_stream_slot(
     doc: &mut Document,
     page_id: ObjectId,
+    top_slot: usize,
     orig_stream_id: ObjectId,
-    owned_top_streams: &mut HashMap<ObjectId, ObjectId>,
+    owned_top_stream_slots: &mut HashMap<usize, ObjectId>,
 ) -> ObjectId {
-    if let Some(&mapped) = owned_top_streams.get(&orig_stream_id) {
+    if let Some(&mapped) = owned_top_stream_slots.get(&top_slot) {
         return mapped;
     }
-    let resolved = ensure_page_owns_top_stream(doc, page_id, orig_stream_id);
-    owned_top_streams.insert(orig_stream_id, resolved);
+    let resolved = ensure_page_owns_top_stream_slot(doc, page_id, top_slot, orig_stream_id);
+    owned_top_stream_slots.insert(top_slot, resolved);
     resolved
 }
 
@@ -161,24 +171,31 @@ pub fn isolate_page_initial_graphics_state(doc: &mut Document, page_id: ObjectId
 fn clone_form_invocation_chain_cow(
     doc: &mut Document,
     page_id: ObjectId,
+    top_slot: usize,
     path: &[FormInvocation],
-    cow_cache: &mut HashMap<Vec<(ObjectId, usize)>, ObjectId>,
-    owned_top_streams: &mut HashMap<ObjectId, ObjectId>,
+    cow_cache: &mut HashMap<(usize, Vec<(ObjectId, usize)>), ObjectId>,
+    owned_top_stream_slots: &mut HashMap<usize, ObjectId>,
 ) -> Result<ObjectId> {
-    let key: Vec<(ObjectId, usize)> = path
+    let raw_key: Vec<(ObjectId, usize)> = path
         .iter()
         .map(|inv| (inv.parent_stream_id, inv.do_operator_index))
         .collect();
-    if let Some(&cached) = cow_cache.get(&key) {
+    let full_key = (top_slot, raw_key.clone());
+    if let Some(&cached) = cow_cache.get(&full_key) {
         return Ok(cached);
     }
 
-    let mut current_parent_stream =
-        resolve_owned_top_stream(doc, page_id, path[0].parent_stream_id, owned_top_streams);
+    let mut current_parent_stream = resolve_owned_top_stream_slot(
+        doc,
+        page_id,
+        top_slot,
+        path[0].parent_stream_id,
+        owned_top_stream_slots,
+    );
     let mut current_parent_owner_dict_id = page_id;
 
     for (depth, inv) in path.iter().enumerate() {
-        let prefix_key = key[..=depth].to_vec();
+        let prefix_key = (top_slot, raw_key[..=depth].to_vec());
         if let Some(&existing_cloned_form) = cow_cache.get(&prefix_key) {
             current_parent_stream = existing_cloned_form;
             current_parent_owner_dict_id = existing_cloned_form;
@@ -398,6 +415,7 @@ pub fn rewrite_page_streams(
     // Group work by target stream (resolving CoW Form XObjects first!)
     #[derive(Default)]
     struct StreamEditPlan {
+        orig_top_slot: usize,
         orig_stream_id: ObjectId,
         orig_path: Vec<FormInvocation>,
         suppressed_uids: HashSet<u64>,
@@ -407,8 +425,8 @@ pub fn rewrite_page_streams(
     }
 
     let orig_top_streams = get_page_content_stream_ids(doc, page_id);
-    let mut owned_top_streams: HashMap<ObjectId, ObjectId> = HashMap::new();
-    let mut cow_cache: HashMap<Vec<(ObjectId, usize)>, ObjectId> = HashMap::new();
+    let mut owned_top_stream_slots: HashMap<usize, ObjectId> = HashMap::new();
+    let mut cow_cache: HashMap<(usize, Vec<(ObjectId, usize)>), ObjectId> = HashMap::new();
     let mut plans: BTreeMap<ObjectId, StreamEditPlan> = BTreeMap::new();
     let mut net_new_page_insertions: Vec<Vec<Operation>> = Vec::new();
 
@@ -427,20 +445,28 @@ pub fn rewrite_page_streams(
         }
 
         // Partition suppression across EVERY stream/Form invocation covered by `matched`
-        // using cached `owned_top_streams` so sibling pages sharing `/Contents` stay 100% isolated (fixes R2-B1)!
+        // using slot-scoped `owned_top_stream_slots` so repeated streams & sibling pages stay 100% isolated (fixes R2-B1 & R2-B3)!
         for g in &matched {
             let sid = if g.invocation_path.is_empty() {
-                resolve_owned_top_stream(doc, page_id, g.stream_id, &mut owned_top_streams)
+                resolve_owned_top_stream_slot(
+                    doc,
+                    page_id,
+                    g.top_stream_slot,
+                    g.stream_id,
+                    &mut owned_top_stream_slots,
+                )
             } else {
                 clone_form_invocation_chain_cow(
                     doc,
                     page_id,
+                    g.top_stream_slot,
                     &g.invocation_path,
                     &mut cow_cache,
-                    &mut owned_top_streams,
+                    &mut owned_top_stream_slots,
                 )?
             };
             let plan = plans.entry(sid).or_default();
+            plan.orig_top_slot = g.top_stream_slot;
             plan.orig_stream_id = g.stream_id;
             plan.orig_path = g.invocation_path.clone();
             plan.suppressed_uids.insert(g.glyph_uid);
@@ -449,19 +475,27 @@ pub fn rewrite_page_streams(
         // Emit logical replacement operations once at the primary drawing-order anchor glyph
         let anchor_glyph = matched.iter().max_by_key(|g| g.draw_sequence).unwrap();
         let anchor_sid = if anchor_glyph.invocation_path.is_empty() {
-            resolve_owned_top_stream(doc, page_id, anchor_glyph.stream_id, &mut owned_top_streams)
+            resolve_owned_top_stream_slot(
+                doc,
+                page_id,
+                anchor_glyph.top_stream_slot,
+                anchor_glyph.stream_id,
+                &mut owned_top_stream_slots,
+            )
         } else {
             clone_form_invocation_chain_cow(
                 doc,
                 page_id,
+                anchor_glyph.top_stream_slot,
                 &anchor_glyph.invocation_path,
                 &mut cow_cache,
-                &mut owned_top_streams,
+                &mut owned_top_stream_slots,
             )?
         };
 
         if !rep.replacement_ops_user_space.is_empty() {
             let plan = plans.entry(anchor_sid).or_default();
+            plan.orig_top_slot = anchor_glyph.top_stream_slot;
             plan.orig_stream_id = anchor_glyph.stream_id;
             plan.orig_path = anchor_glyph.invocation_path.clone();
             if !anchor_glyph.invocation_path.is_empty() {
@@ -503,6 +537,7 @@ pub fn rewrite_page_streams(
     // split top-level `/Contents` streams so nested `BT` or premature `ET` never occur (fixes R2-B2)!
     let rewrite_single_stream = |doc: &mut Document,
                                  target_sid: ObjectId,
+                                 orig_top_slot: usize,
                                  orig_sid: ObjectId,
                                  orig_path: &[FormInvocation],
                                  plan_opt: Option<&StreamEditPlan>,
@@ -544,7 +579,11 @@ pub fn rewrite_page_streams(
         let stream_glyphs: Vec<&SourceGlyph> = interpreted
             .glyphs
             .iter()
-            .filter(|g| g.stream_id == orig_sid && g.invocation_path == orig_path)
+            .filter(|g| {
+                g.top_stream_slot == orig_top_slot
+                    && g.stream_id == orig_sid
+                    && g.invocation_path == orig_path
+            })
             .collect();
         let mut glyphs_by_op: HashMap<usize, Vec<&SourceGlyph>> = HashMap::new();
         for g in &stream_glyphs {
@@ -667,17 +706,25 @@ pub fn rewrite_page_streams(
         let mut page_deferred = Vec::new();
         let total_top = orig_top_streams.len();
         for (idx, &orig_sid) in orig_top_streams.iter().enumerate() {
-            let mut target_sid = owned_top_streams.get(&orig_sid).copied().unwrap_or(orig_sid);
-            let plan_opt = plans.get(&target_sid).filter(|p| p.orig_path.is_empty());
+            let mut target_sid = owned_top_stream_slots.get(&idx).copied().unwrap_or(orig_sid);
+            let plan_opt = plans
+                .get(&target_sid)
+                .filter(|p| p.orig_path.is_empty() && p.orig_top_slot == idx);
             if plan_opt.is_none() && !page_deferred.is_empty() {
-                // Ensure ownership if a deferred replacement from Stream 1 flushes at `ET` in Stream 2!
-                target_sid =
-                    resolve_owned_top_stream(doc, page_id, orig_sid, &mut owned_top_streams);
+                // Ensure slot ownership if a deferred replacement from Stream 1 flushes at `ET` in Stream 2!
+                target_sid = resolve_owned_top_stream_slot(
+                    doc,
+                    page_id,
+                    idx,
+                    orig_sid,
+                    &mut owned_top_stream_slots,
+                );
             }
             let is_last = idx + 1 == total_top;
             rewrite_single_stream(
                 doc,
                 target_sid,
+                idx,
                 orig_sid,
                 &[],
                 plan_opt,
@@ -701,6 +748,7 @@ pub fn rewrite_page_streams(
         rewrite_single_stream(
             doc,
             form_sid,
+            plan.orig_top_slot,
             plan.orig_stream_id,
             &plan.orig_path,
             Some(plan),

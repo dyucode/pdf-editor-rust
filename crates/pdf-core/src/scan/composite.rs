@@ -43,10 +43,17 @@ impl EffectiveScanResolution {
 pub const MAX_PARAGRAPH_TEXTURE_SIDE: u32 = 4096;
 pub const MAX_PARAGRAPH_PIXELS: usize = 4 * 1024 * 1024; // 16 MiB RGBA max
 
+#[derive(Debug, Clone)]
+pub struct ParagraphRaster {
+    pub image: RgbaImage,
+    pub pixels_per_point: f64,
+}
+
 /// Computes a safe paragraph rasterization DPI guaranteed to keep both axes `<= max_side`
-/// and total RGBA pixels `<= MAX_PARAGRAPH_PIXELS` (fixes B4).
+/// and total RGBA pixels `<= MAX_PARAGRAPH_PIXELS` without an artificial minimum-scale floor (fixes B4 & R2-M5).
 pub fn clamp_paragraph_raster_dpi(layout: &ParagraphLayout, desired_dpi: f64, max_side: u32) -> f64 {
-    let side_cap = max_side.clamp(256, MAX_PARAGRAPH_TEXTURE_SIDE) as f64 - 8.0;
+    let clamped_side = max_side.min(MAX_PARAGRAPH_TEXTURE_SIDE).max(64);
+    let side_cap = (clamped_side.saturating_sub(8)).max(16) as f64;
     let req_w = layout
         .lines
         .iter()
@@ -63,12 +70,12 @@ pub fn clamp_paragraph_raster_dpi(layout: &ParagraphLayout, desired_dpi: f64, ma
     let max_scale_h = side_cap / req_h;
     let max_scale_area =
         ((MAX_PARAGRAPH_PIXELS as f64 * 0.96) / ((req_w + 12.0) * (req_h + 12.0))).sqrt();
-    let desired_scale = (desired_dpi / 72.0).max(0.1);
+    let desired_scale = (desired_dpi / 72.0).max(1e-4);
     let safe_scale = desired_scale
         .min(max_scale_w)
         .min(max_scale_h)
         .min(max_scale_area)
-        .max(0.02);
+        .max(1e-6);
     safe_scale * 72.0
 }
 
@@ -79,8 +86,28 @@ pub fn rasterize_layout_to_rgba(
     scan_realism: f32,
     grain_seed: u64,
 ) -> RgbaImage {
-    let safe_dpi = clamp_paragraph_raster_dpi(layout, dpi, MAX_PARAGRAPH_TEXTURE_SIDE);
-    let scale = (safe_dpi / 72.0).max(0.02);
+    rasterize_layout_with_scale(
+        catalog,
+        layout,
+        dpi,
+        scan_realism,
+        grain_seed,
+        MAX_PARAGRAPH_TEXTURE_SIDE,
+    )
+    .image
+}
+
+pub fn rasterize_layout_with_scale(
+    catalog: &mut FontCatalog,
+    layout: &ParagraphLayout,
+    dpi: f64,
+    scan_realism: f32,
+    grain_seed: u64,
+    max_side: u32,
+) -> ParagraphRaster {
+    let side_limit = max_side.min(MAX_PARAGRAPH_TEXTURE_SIDE).max(64);
+    let safe_dpi = clamp_paragraph_raster_dpi(layout, dpi, side_limit);
+    let mut scale = (safe_dpi / 72.0).max(1e-6);
     let req_w = layout
         .lines
         .iter()
@@ -93,8 +120,19 @@ pub fn rasterize_layout_to_rgba(
         .unwrap_or_else(|| layout.bounds_local.height())
         .max(layout.bounds_local.height())
         .max(1.0);
-    let px_w = ((req_w * scale).ceil() as u32 + 8).clamp(8, MAX_PARAGRAPH_TEXTURE_SIDE);
-    let px_h = ((req_h * scale).ceil() as u32 + 8).clamp(8, MAX_PARAGRAPH_TEXTURE_SIDE);
+    let mut px_w = ((req_w * scale).ceil() as u32)
+        .saturating_add(8)
+        .clamp(8, side_limit);
+    let mut px_h = ((req_h * scale).ceil() as u32)
+        .saturating_add(8)
+        .clamp(8, side_limit);
+    // R2-M5: Enforce absolute integer pixel-product budget even on 300,000 x 300,000 pt geometries!
+    if (px_w as usize).saturating_mul(px_h as usize) > MAX_PARAGRAPH_PIXELS {
+        let shrink = (MAX_PARAGRAPH_PIXELS as f64 / ((px_w as f64) * (px_h as f64))).sqrt();
+        px_w = ((px_w as f64 * shrink).floor() as u32).clamp(1, side_limit);
+        px_h = ((px_h as f64 * shrink).floor() as u32).clamp(1, side_limit);
+        scale = (scale * shrink).max(1e-6);
+    }
     let buf_len = (px_w as usize).saturating_mul(px_h as usize);
 
     let mut r_buf = vec![0.0f32; buf_len];
@@ -232,7 +270,48 @@ pub fn rasterize_layout_to_rgba(
             );
         }
     }
-    out
+    ParagraphRaster {
+        image: out,
+        pixels_per_point: scale,
+    }
+}
+
+fn sample_bilinear_premul_rgba(img: &RgbaImage, u: f64, v: f64) -> (f32, f32, f32, f32) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    if u < -0.5 || v < -0.5 || u >= w as f64 - 0.5 || v >= h as f64 - 0.5 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let x0 = u.floor() as i32;
+    let y0 = v.floor() as i32;
+    let fx = (u - x0 as f64) as f32;
+    let fy = (v - y0 as f64) as f32;
+
+    let fetch = |x: i32, y: i32| -> (f32, f32, f32, f32) {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            let p = img.get_pixel(x as u32, y as u32).0;
+            let a = p[3] as f32 / 255.0;
+            (p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a)
+        }
+    };
+
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x0 + 1, y0);
+    let c01 = fetch(x0, y0 + 1);
+    let c11 = fetch(x0 + 1, y0 + 1);
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    (
+        c00.0 * w00 + c10.0 * w10 + c01.0 * w01 + c11.0 * w11,
+        c00.1 * w00 + c10.1 * w10 + c01.1 * w01 + c11.1 * w11,
+        c00.2 * w00 + c10.2 * w10 + c01.2 * w01 + c11.2 * w11,
+        (c00.3 * w00 + c10.3 * w10 + c01.3 * w01 + c11.3 * w11).clamp(0.0, 1.0),
+    )
 }
 
 pub fn render_scan_edits_preview_from_source(
@@ -321,47 +400,79 @@ pub fn render_scan_edits_preview_from_source(
         let Some(layout) = layout_opt else {
             continue;
         };
-        let rgba = rasterize_layout_to_rgba(
+        let raster = rasterize_layout_with_scale(
             catalog,
             layout,
             eff_dpi,
             blk.scan_params.scan_realism,
             blk.scan_params.grain_seed ^ blk.id.0,
+            MAX_PARAGRAPH_TEXTURE_SIDE,
         );
+        let rgba = &raster.image;
+        let src_scale = raster.pixels_per_point.max(1e-6);
         let page_rect = painted_scan_block_page_bounds(blk, Some(layout));
         if page_rect.intersection(&page_domain).is_none() {
             continue;
         }
-        // Signed destination origin so partially off-page boxes clip cleanly instead of shifting inward!
-        let ox_i = (page_rect.x0 * sx).round() as i64;
-        let oy_i = (page_rect.y0 * sy).round() as i64;
 
-        for y in 0..rgba.height() {
-            let py_i = oy_i + y as i64;
-            if py_i < 0 {
-                continue;
-            }
-            let py = py_i as u32;
-            if py >= ih {
-                break;
-            }
-            for x in 0..rgba.width() {
-                let px_i = ox_i + x as i64;
-                if px_i < 0 {
+        // R2-B1: Preserve exact physical glyph coordinates in page points even when `src_scale`
+        // was reduced by the paragraph pixel budget or when scan DPI is anisotropic (`sx != sy`)!
+        if (src_scale - sx).abs() <= 1e-3 && (src_scale - sy).abs() <= 1e-3 {
+            let ox_i = (page_rect.x0 * sx).round() as i64;
+            let oy_i = (page_rect.y0 * sy).round() as i64;
+            for y in 0..rgba.height() {
+                let py_i = oy_i + y as i64;
+                if py_i < 0 {
                     continue;
                 }
-                let px = px_i as u32;
-                if px >= iw {
+                let py = py_i as u32;
+                if py >= ih {
                     break;
                 }
-                let sp = rgba.get_pixel(x, y).0;
-                let a = sp[3] as f32 / 255.0;
-                if a > 0.003 {
-                    let dp = working.get_pixel(px, py).0;
-                    let r = (dp[0] as f32 * (1.0 - a) + sp[0] as f32 * a).round() as u8;
-                    let g = (dp[1] as f32 * (1.0 - a) + sp[1] as f32 * a).round() as u8;
-                    let b = (dp[2] as f32 * (1.0 - a) + sp[2] as f32 * a).round() as u8;
-                    working.put_pixel(px, py, Rgb([r, g, b]));
+                for x in 0..rgba.width() {
+                    let px_i = ox_i + x as i64;
+                    if px_i < 0 {
+                        continue;
+                    }
+                    let px = px_i as u32;
+                    if px >= iw {
+                        break;
+                    }
+                    let sp = rgba.get_pixel(x, y).0;
+                    let a = sp[3] as f32 / 255.0;
+                    if a > 0.003 {
+                        let dp = working.get_pixel(px, py).0;
+                        let r = (dp[0] as f32 * (1.0 - a) + sp[0] as f32 * a).round() as u8;
+                        let g = (dp[1] as f32 * (1.0 - a) + sp[1] as f32 * a).round() as u8;
+                        let b = (dp[2] as f32 * (1.0 - a) + sp[2] as f32 * a).round() as u8;
+                        working.put_pixel(px, py, Rgb([r, g, b]));
+                    }
+                }
+            }
+        } else {
+            let ox_f = page_rect.x0 * sx;
+            let oy_f = page_rect.y0 * sy;
+            let dst_w_px = (rgba.width() as f64 / src_scale) * sx;
+            let dst_h_px = (rgba.height() as f64 / src_scale) * sy;
+            let dst_x0 = ox_f.floor().max(0.0) as u32;
+            let dst_y0 = oy_f.floor().max(0.0) as u32;
+            let dst_x1 = ((ox_f + dst_w_px).ceil().max(0.0) as u32).min(iw);
+            let dst_y1 = ((oy_f + dst_h_px).ceil().max(0.0) as u32).min(ih);
+
+            for py in dst_y0..dst_y1 {
+                let ly_pt = (py as f64 + 0.5 - oy_f) / sy;
+                let sv = ly_pt * src_scale - 0.5;
+                for px in dst_x0..dst_x1 {
+                    let lx_pt = (px as f64 + 0.5 - ox_f) / sx;
+                    let su = lx_pt * src_scale - 0.5;
+                    let (pr, pg, pb, a) = sample_bilinear_premul_rgba(rgba, su, sv);
+                    if a > 0.003 {
+                        let dp = working.get_pixel(px, py).0;
+                        let r = (dp[0] as f32 * (1.0 - a) + pr).round().clamp(0.0, 255.0) as u8;
+                        let g = (dp[1] as f32 * (1.0 - a) + pg).round().clamp(0.0, 255.0) as u8;
+                        let b = (dp[2] as f32 * (1.0 - a) + pb).round().clamp(0.0, 255.0) as u8;
+                        working.put_pixel(px, py, Rgb([r, g, b]));
+                    }
                 }
             }
         }

@@ -6,7 +6,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::RgbImage;
-use lopdf::Document;
+use lopdf::{Document, LoadOptions};
 
 use crate::content::{interpret_page, reconstruct_paragraphs, LayoutGranularity};
 use crate::document::{BlockId, DocumentId, DocumentSession, RevisionId};
@@ -57,7 +57,7 @@ pub fn open_pdf_session(
         };
     }
 
-    let mut doc = Document::load_mem(&raw_pdf_bytes)
+    let mut doc = Document::load_mem_with_options(&raw_pdf_bytes, LoadOptions::with_password(pw))
         .map_err(|e| PdfCoreError::Parse(format!("lopdf 解析失败: {e}")))?;
 
     let mut was_unlocked = false;
@@ -65,11 +65,24 @@ pub fn open_pdf_session(
         doc.decrypt(pw)
             .map_err(|e| PdfCoreError::Encrypted(format!("解密 PDF 内容流失败: {e}")))?;
         doc.trailer.remove(b"Encrypt");
+        doc.encryption_state = None;
         let mut clean = Vec::with_capacity(raw_pdf_bytes.len());
         doc.save_to(&mut clean)
             .map_err(|e| PdfCoreError::Parse(format!("序列化已解锁 PDF 失败: {e}")))?;
         doc = Document::load_mem(&clean)
             .map_err(|e| PdfCoreError::Parse(format!("重载已解锁 PDF 失败: {e}")))?;
+        was_unlocked = true;
+        clean
+    } else if doc.was_encrypted() {
+        // R2-B2: lopdf 0.48.0 auto-decrypts empty-user-password PDFs during `load_mem`,
+        // leaving `is_encrypted() == false` while `was_encrypted() == true`!
+        doc.trailer.remove(b"Encrypt");
+        doc.encryption_state = None;
+        let mut clean = Vec::with_capacity(raw_pdf_bytes.len());
+        doc.save_to(&mut clean)
+            .map_err(|e| PdfCoreError::Parse(format!("序列化自动解密 PDF 失败: {e}")))?;
+        doc = Document::load_mem(&clean)
+            .map_err(|e| PdfCoreError::Parse(format!("重载自动解密 PDF 失败: {e}")))?;
         was_unlocked = true;
         clean
     } else {

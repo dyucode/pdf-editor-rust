@@ -66,6 +66,8 @@ pub fn get_inherited_resources(doc: &Document, page_id: ObjectId) -> Dictionary 
     Dictionary::new()
 }
 
+pub const MAX_CONTENTS_ARRAY_DEPTH: usize = 16;
+
 pub fn get_page_content_stream_ids(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
     let Ok(page_dict) = doc.get_dictionary(page_id) else {
         return Vec::new();
@@ -74,8 +76,8 @@ pub fn get_page_content_stream_ids(doc: &Document, page_id: ObjectId) -> Vec<Obj
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut visited = HashSet::new();
-    collect_content_stream_ids_rec(doc, contents, &mut out, &mut visited);
+    let mut active_ancestors = Vec::new();
+    collect_content_stream_ids_rec(doc, contents, &mut out, &mut active_ancestors, 0);
     out
 }
 
@@ -83,29 +85,48 @@ fn collect_content_stream_ids_rec(
     doc: &Document,
     obj: &Object,
     out: &mut Vec<ObjectId>,
-    visited: &mut HashSet<ObjectId>,
+    active_ancestors: &mut Vec<ObjectId>,
+    depth: usize,
 ) {
+    if depth > MAX_CONTENTS_ARRAY_DEPTH {
+        return;
+    }
     match obj {
         Object::Reference(id) => {
-            if !visited.insert(*id) {
+            // R2-B3: Detect cycles along active recursion ancestry ONLY — preserve repeated sibling stream references!
+            if active_ancestors.contains(id) {
                 return;
             }
+            active_ancestors.push(*id);
             match doc.get_object(*id) {
                 Ok(Object::Stream(_)) => out.push(*id),
                 Ok(Object::Array(arr)) => {
                     for item in arr {
-                        collect_content_stream_ids_rec(doc, item, out, visited);
+                        collect_content_stream_ids_rec(
+                            doc,
+                            item,
+                            out,
+                            active_ancestors,
+                            depth + 1,
+                        );
                     }
                 }
-                Ok( nested @ Object::Reference(_) ) => {
-                    collect_content_stream_ids_rec(doc, nested, out, visited);
+                Ok(nested @ Object::Reference(_)) => {
+                    collect_content_stream_ids_rec(
+                        doc,
+                        nested,
+                        out,
+                        active_ancestors,
+                        depth + 1,
+                    );
                 }
                 _ => {}
             }
+            active_ancestors.pop();
         }
         Object::Array(arr) => {
             for item in arr {
-                collect_content_stream_ids_rec(doc, item, out, visited);
+                collect_content_stream_ids_rec(doc, item, out, active_ancestors, depth + 1);
             }
         }
         _ => {}

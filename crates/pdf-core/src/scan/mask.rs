@@ -58,6 +58,7 @@ pub fn sample_deep_ink_and_paper(crop: &RgbImage) -> InkPaperSample {
     let paper_luma = 0.299 * pr as f32 + 0.587 * pg as f32 + 0.114 * pb as f32;
 
     let total = w * h;
+    let mut contrast_grid = vec![0.0f32; total];
     let mut scored: Vec<(f32, [u8; 3])> = Vec::with_capacity(total);
     let mut bg_lumas: Vec<f32> = Vec::new();
     let mut dark_mid_count = 0usize;
@@ -71,6 +72,7 @@ pub fn sample_deep_ink_and_paper(crop: &RgbImage) -> InkPaperSample {
             let p = crop.get_pixel(x as u32, y as u32).0;
             let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
             let diff = (luma - paper_luma).abs();
+            contrast_grid[y * w + x] = diff;
             scored.push((diff, p));
             if diff <= 14.0 {
                 bg_lumas.push(luma);
@@ -84,18 +86,79 @@ pub fn sample_deep_ink_and_paper(crop: &RgbImage) -> InkPaperSample {
         }
     }
 
-    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let top_k = (total * 3 / 100).max(8).min(total);
-    let core_slice = &scored[total - top_k..];
-    let ink_color = if core_slice.last().is_some_and(|s| s.0 >= 18.0) {
-        let mut ir: Vec<u8> = core_slice.iter().map(|s| s.1[0]).collect();
-        let mut ig: Vec<u8> = core_slice.iter().map(|s| s.1[1]).collect();
-        let mut ib: Vec<u8> = core_slice.iter().map(|s| s.1[2]).collect();
+    // R2-M7: Exclude full-span table lines and overlapping saturated official seals (`公章`)
+    // whenever genuine neutral dark/light text strokes exist in the crop!
+    let mut row_is_rule = vec![false; h];
+    if w >= 20 && h >= 8 {
+        for y in 0..h {
+            let dark_cols = (0..w).filter(|&x| contrast_grid[y * w + x] > 22.0).count();
+            if dark_cols * 100 >= w * 72 {
+                row_is_rule[y] = true;
+            }
+        }
+    }
+    let mut col_is_rule = vec![false; w];
+    if h >= 16 && w >= 8 {
+        for x in 0..w {
+            let dark_rows = (0..h).filter(|&y| contrast_grid[y * w + x] > 22.0).count();
+            if dark_rows * 100 >= h * 72 {
+                col_is_rule[x] = true;
+            }
+        }
+    }
+
+    let mut neutral_fg: Vec<(f32, [u8; 3])> = Vec::new();
+    let mut non_rule_fg: Vec<(f32, [u8; 3])> = Vec::new();
+    for y in 0..h {
+        if row_is_rule[y] {
+            continue;
+        }
+        for x in 0..w {
+            if col_is_rule[x] {
+                continue;
+            }
+            let diff = contrast_grid[y * w + x];
+            if diff < 18.0 {
+                continue;
+            }
+            let p = crop.get_pixel(x as u32, y as u32).0;
+            non_rule_fg.push((diff, p));
+            let cmax = p[0].max(p[1]).max(p[2]);
+            let cmin = p[0].min(p[1]).min(p[2]);
+            if cmax - cmin <= 42 {
+                neutral_fg.push((diff, p));
+            }
+        }
+    }
+
+    let pick_median_from_top = |mut cands: Vec<(f32, [u8; 3])>| -> ColorRgba {
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let k = (cands.len() * 35 / 100).max(8).min(cands.len());
+        let slice = &cands[cands.len() - k..];
+        let mut ir: Vec<u8> = slice.iter().map(|s| s.1[0]).collect();
+        let mut ig: Vec<u8> = slice.iter().map(|s| s.1[1]).collect();
+        let mut ib: Vec<u8> = slice.iter().map(|s| s.1[2]).collect();
         ColorRgba::rgb(median_u8(&mut ir), median_u8(&mut ig), median_u8(&mut ib))
-    } else if paper_luma >= 128.0 {
-        ColorRgba::rgb(36, 36, 40)
+    };
+
+    let ink_color = if neutral_fg.len() >= 12 {
+        pick_median_from_top(neutral_fg)
+    } else if non_rule_fg.len() >= 8 {
+        pick_median_from_top(non_rule_fg)
     } else {
-        ColorRgba::rgb(240, 240, 240)
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let top_k = (total * 3 / 100).max(8).min(total);
+        let core_slice = &scored[total - top_k..];
+        if core_slice.last().is_some_and(|s| s.0 >= 18.0) {
+            let mut ir: Vec<u8> = core_slice.iter().map(|s| s.1[0]).collect();
+            let mut ig: Vec<u8> = core_slice.iter().map(|s| s.1[1]).collect();
+            let mut ib: Vec<u8> = core_slice.iter().map(|s| s.1[2]).collect();
+            ColorRgba::rgb(median_u8(&mut ir), median_u8(&mut ig), median_u8(&mut ib))
+        } else if paper_luma >= 128.0 {
+            ColorRgba::rgb(36, 36, 40)
+        } else {
+            ColorRgba::rgb(240, 240, 240)
+        }
     };
 
     let noise_std = if bg_lumas.len() >= 8 {

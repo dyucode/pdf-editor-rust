@@ -776,12 +776,23 @@ pub fn render_document_canvas(
                     modifiers,
                     ..
                 } => {
+                    let prev_scan = c.editor.draft_scan_params;
                     if c.editor
                         .handle_key_press(*key, *modifiers, c.session, c.catalog)
                         .is_some()
                     {
                         events.push(CanvasEvent::RevisionChanged);
                         c.state.toolbar_anchor = None;
+                    } else if c.editor.is_active()
+                        && c.editor.engine == BlockEngineKind::ScannedImage
+                        && c.editor.draft_scan_params != prev_scan
+                    {
+                        if let Some(bid) = c.editor.active_block {
+                            events.push(CanvasEvent::RequestCleanSurfaceWithScanParams {
+                                block_id: bid,
+                                params: c.editor.draft_scan_params,
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -827,88 +838,91 @@ pub fn render_document_canvas(
             );
         }
 
-        let tb_size = if c.editor.engine == BlockEngineKind::ScannedImage {
-            egui::vec2(850.0, 44.0)
-        } else {
-            egui::vec2(690.0, 44.0)
-        };
-        let anchor = c.state.toolbar_anchor.get_or_insert_with(|| {
-            FloatingToolbarAnchor::compute_initial(frame_screen, canvas_rect, tb_size)
-        });
-        let lock_tb = c.editor.actively_typing
-            || c.editor.phase == EditorSessionPhase::Composing
-            || c.editor.phase == EditorSessionPhase::ToolbarInteraction;
-        anchor.update_for_frame(frame_screen, canvas_rect, lock_tb);
-        let anchor_snapshot = *anchor;
-
-        let primary = c.editor.primary_span();
-        let props = ToolbarRenderProps {
-            engine: c.editor.engine,
-            font_match: c.editor.font_match.as_ref(),
-            available_families: c.available_families,
-            current_family: &primary.font_family,
-            font_size_pt: primary.font_size_pt,
-            bold: primary.bold,
-            italic: primary.italic,
-            color: primary.color,
-            alignment: c.editor.draft_alignment,
-            scan_params: c.editor.draft_scan_params,
-            ocr_confidence: c.editor.ocr_confidence,
-            tokens: c.tokens,
-        };
-        let (mut tb_actions, interacting) =
-            render_floating_toolbar(ui.ctx(), &anchor_snapshot, &props);
-        if interacting && c.editor.phase != EditorSessionPhase::Composing {
-            c.editor.phase = EditorSessionPhase::ToolbarInteraction;
-        } else if !interacting && c.editor.phase == EditorSessionPhase::ToolbarInteraction {
-            c.editor.phase = EditorSessionPhase::Editing;
-        }
-
-        if let Some(ov) = c.editor.current_layout().and_then(|l| l.overflow) {
-            let cur_bounds = c.editor.draft_geometry.page_bounds();
-            let expanded_probe = RectPt::new(
-                cur_bounds.x0,
-                cur_bounds.y1,
-                cur_bounds.x1,
-                cur_bounds.y0 + ov.required_height_pt + 6.0,
-            );
-            let has_collision_below = c
-                .session
-                .blocks_on_page(c.page_index)
-                .into_iter()
-                .any(|b| {
-                    Some(b.id) != c.editor.active_block
-                        && b.geometry.page_bounds().intersects(&expanded_probe)
-                });
-            if let Some(ov_act) = render_overflow_action_bar(
-                ui.ctx(),
-                frame_screen,
-                canvas_rect,
-                ov,
-                has_collision_below,
-                c.tokens,
-            ) {
-                tb_actions.push(ov_act);
-            }
-        }
-
-        for act in tb_actions {
-            let new_scan_params = match &act {
-                crate::floating_toolbar::ToolbarAction::UpdateScanParams(p) => Some(*p),
-                _ => None,
+        if !c.input_blocked {
+            let tb_size = if c.editor.engine == BlockEngineKind::ScannedImage {
+                egui::vec2(850.0, 44.0)
+            } else {
+                egui::vec2(690.0, 44.0)
             };
-            if c.editor
-                .apply_toolbar_action(act, c.session, c.catalog)
-                .is_some()
-            {
-                events.push(CanvasEvent::RevisionChanged);
-                c.state.toolbar_anchor = None;
-            } else if let (Some(params), Some(bid)) = (new_scan_params, c.editor.active_block) {
-                // M2: Regenerate live repaired background whenever scan repair settings change!
-                events.push(CanvasEvent::RequestCleanSurfaceWithScanParams {
-                    block_id: bid,
-                    params,
-                });
+            let anchor = c.state.toolbar_anchor.get_or_insert_with(|| {
+                FloatingToolbarAnchor::compute_initial(frame_screen, canvas_rect, tb_size)
+            });
+            let lock_tb = c.editor.actively_typing
+                || c.editor.phase == EditorSessionPhase::Composing
+                || c.editor.phase == EditorSessionPhase::ToolbarInteraction;
+            anchor.update_for_frame(frame_screen, canvas_rect, lock_tb);
+            let anchor_snapshot = *anchor;
+
+            let primary = c.editor.primary_span();
+            let props = ToolbarRenderProps {
+                engine: c.editor.engine,
+                font_match: c.editor.font_match.as_ref(),
+                available_families: c.available_families,
+                current_family: &primary.font_family,
+                font_size_pt: primary.font_size_pt,
+                bold: primary.bold,
+                italic: primary.italic,
+                color: primary.color,
+                alignment: c.editor.draft_alignment,
+                scan_params: c.editor.draft_scan_params,
+                ocr_confidence: c.editor.ocr_confidence,
+                tokens: c.tokens,
+            };
+            let (mut tb_actions, interacting) =
+                render_floating_toolbar(ui.ctx(), &anchor_snapshot, &props);
+            if interacting && c.editor.phase != EditorSessionPhase::Composing {
+                c.editor.phase = EditorSessionPhase::ToolbarInteraction;
+            } else if !interacting && c.editor.phase == EditorSessionPhase::ToolbarInteraction {
+                c.editor.phase = EditorSessionPhase::Editing;
+            }
+
+            if let Some(ov) = c.editor.current_layout().and_then(|l| l.overflow) {
+                let cur_bounds = c.editor.draft_geometry.page_bounds();
+                let expanded_probe = RectPt::new(
+                    cur_bounds.x0,
+                    cur_bounds.y1,
+                    cur_bounds.x1,
+                    cur_bounds.y0 + ov.required_height_pt + 6.0,
+                );
+                let has_collision_below = c
+                    .session
+                    .blocks_on_page(c.page_index)
+                    .into_iter()
+                    .any(|b| {
+                        Some(b.id) != c.editor.active_block
+                            && b.geometry.page_bounds().intersects(&expanded_probe)
+                    });
+                if let Some(ov_act) = render_overflow_action_bar(
+                    ui.ctx(),
+                    frame_screen,
+                    canvas_rect,
+                    ov,
+                    has_collision_below,
+                    c.tokens,
+                ) {
+                    tb_actions.push(ov_act);
+                }
+            }
+
+            for act in tb_actions {
+                let new_scan_params = match &act {
+                    crate::floating_toolbar::ToolbarAction::UpdateScanParams(p) => Some(*p),
+                    _ => None,
+                };
+                if c.editor
+                    .apply_toolbar_action(act, c.session, c.catalog)
+                    .is_some()
+                {
+                    events.push(CanvasEvent::RevisionChanged);
+                    c.state.toolbar_anchor = None;
+                } else if let (Some(params), Some(bid)) = (new_scan_params, c.editor.active_block)
+                {
+                    // M2: Regenerate live repaired background whenever scan repair settings change!
+                    events.push(CanvasEvent::RequestCleanSurfaceWithScanParams {
+                        block_id: bid,
+                        params,
+                    });
+                }
             }
         }
     }

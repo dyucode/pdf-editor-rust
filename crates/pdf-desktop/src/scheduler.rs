@@ -120,6 +120,60 @@ pub fn is_job_result_fresh(key: &JobKey, active: &ActiveViewIdentity) -> bool {
         && key.generation >= active.min_generation
 }
 
+/// Estimates physical font size (in 0.5-pt increments) from individual detected OCR line heights
+/// rather than the full multiline selection box height (fixes R2-M7).
+pub fn estimate_ocr_font_size_pt(
+    region_height_pt: f64,
+    detected_line_heights_pt: &[f64],
+) -> f64 {
+    let mut valid: Vec<f64> = detected_line_heights_pt
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite() && *h >= 4.0)
+        .collect();
+    let base_line_h = if !valid.is_empty() {
+        valid.sort_by(f64::total_cmp);
+        valid[valid.len() / 2]
+    } else {
+        region_height_pt.max(6.0)
+    };
+    let raw = (base_line_h * 0.78).clamp(7.5, 42.0);
+    (raw * 2.0).round() * 0.5
+}
+
+fn measure_trimmed_ink_height_px(crop: &image::RgbImage, paper_luma: f32) -> Option<f64> {
+    let (w, h) = (crop.width() as usize, crop.height() as usize);
+    if w < 4 || h < 4 {
+        return None;
+    }
+    let min_hits = (w / 24).clamp(2, 8);
+    let mut first_row = None;
+    let mut last_row = None;
+    for y in 0..h {
+        let mut hits = 0usize;
+        for x in 0..w {
+            let p = crop.get_pixel(x as u32, y as u32).0;
+            let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            if (luma - paper_luma).abs() > 24.0 {
+                hits += 1;
+                if hits >= min_hits {
+                    break;
+                }
+            }
+        }
+        if hits >= min_hits {
+            if first_row.is_none() {
+                first_row = Some(y);
+            }
+            last_row = Some(y);
+        }
+    }
+    match (first_row, last_row) {
+        (Some(y0), Some(y1)) if y1 >= y0 + 3 => Some((y1 - y0 + 1) as f64),
+        _ => None,
+    }
+}
+
 const QUEUE_CAPS: [usize; 5] = [4, 16, 8, 12, 32];
 
 struct SharedQueues {
@@ -497,13 +551,19 @@ fn execute_job(
                     .map(|g| g.glyph_uid)
                     .collect();
 
-                let est_fs = (rect_pt.height() * 0.76).clamp(8.0, 42.0);
+                let paper_luma = 0.299 * sample.paper_color.r as f32
+                    + 0.587 * sample.paper_color.g as f32
+                    + 0.114 * sample.paper_color.b as f32;
+                let trimmed_h_pt = measure_trimmed_ink_height_px(&crop, paper_luma)
+                    .map(|px| px * sy)
+                    .unwrap_or_else(|| rect_pt.height());
+                let est_fs = estimate_ocr_font_size_pt(rect_pt.height(), &[trimmed_h_pt]);
                 let geom = ParagraphGeometry::from_page_rect(rect_pt);
                 let content = BlockContent::Text {
                     spans: vec![RichSpan {
                         text: ob.text,
                         font_family: "SimSun".to_string(),
-                        font_size_pt: (est_fs * 2.0).round() * 0.5,
+                        font_size_pt: est_fs,
                         color: sample.ink_color,
                         bold: sample.is_bold,
                         italic: false,
@@ -617,13 +677,18 @@ fn execute_job(
                 return WorkerResultPayload::RegionErase { block: blk };
             }
 
-            // R2-B5: Only explicit `erase_only` may erase without recognized text!
+            // R2-B5 & R2-M7: Only explicit `erase_only` may erase without recognized text,
+            // and multiline selections estimate font size from individual detected line boxes!
             let ocr = ocr_engine.as_ref().unwrap();
-            let ocr_outcome = if crop.height() > 68 {
+            let mut detected_line_heights_pt: Vec<f64> = Vec::new();
+            let ocr_outcome = if crop.height() > 42 {
                 match ocr.detect_and_recognize(&crop) {
                     Ok((lines, _)) if !lines.is_empty() => {
                         let avg_c =
                             lines.iter().map(|l| l.confidence).sum::<f32>() / lines.len() as f32;
+                        for l in &lines {
+                            detected_line_heights_pt.push(l.pixel_rect.height() / sy.max(1e-4));
+                        }
                         let joined = lines
                             .into_iter()
                             .map(|l| l.text)
@@ -646,12 +711,26 @@ fn execute_job(
                 }
             };
 
-            let est_fs = (clipped_rect.height().min(28.0) * 0.72).clamp(9.0, 32.0);
+            if detected_line_heights_pt.is_empty() {
+                let line_cnt = recognized_text.lines().count().max(1) as f64;
+                let paper_luma = 0.299 * sample.paper_color.r as f32
+                    + 0.587 * sample.paper_color.g as f32
+                    + 0.114 * sample.paper_color.b as f32;
+                let single_h = if line_cnt > 1.0 {
+                    clipped_rect.height() / line_cnt
+                } else {
+                    measure_trimmed_ink_height_px(&crop, paper_luma)
+                        .map(|px| px / sy.max(1e-4))
+                        .unwrap_or_else(|| clipped_rect.height())
+                };
+                detected_line_heights_pt.push(single_h);
+            }
+            let est_fs = estimate_ocr_font_size_pt(clipped_rect.height(), &detected_line_heights_pt);
             let content = BlockContent::Text {
                 spans: vec![RichSpan {
                     text: recognized_text,
                     font_family: "SimSun".to_string(),
-                    font_size_pt: (est_fs * 2.0).round() * 0.5,
+                    font_size_pt: est_fs,
                     color: sample.ink_color,
                     bold: sample.is_bold,
                     italic: false,

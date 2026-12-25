@@ -14,6 +14,7 @@ pub struct FormInvocation {
 #[derive(Debug, Clone)]
 pub struct SourceGlyph {
     pub glyph_uid: u64,
+    pub top_stream_slot: usize,
     pub stream_id: ObjectId,
     pub invocation_path: Vec<FormInvocation>,
     pub operator_index: usize,

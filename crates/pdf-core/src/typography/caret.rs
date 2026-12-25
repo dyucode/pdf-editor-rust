@@ -98,8 +98,16 @@ impl CaretNavigator {
     }
 
     pub fn hit_test_local(layout: &ParagraphLayout, local_x_pt: f64, local_y_pt: f64) -> usize {
+        Self::hit_test_local_with_affinity(layout, local_x_pt, local_y_pt).0
+    }
+
+    pub fn hit_test_local_with_affinity(
+        layout: &ParagraphLayout,
+        local_x_pt: f64,
+        local_y_pt: f64,
+    ) -> (usize, CaretAffinity) {
         if layout.lines.is_empty() {
-            return 0;
+            return (0, CaretAffinity::Trailing);
         }
         // 1. Pick closest line vertically
         let line_idx = layout
@@ -126,13 +134,21 @@ impl CaretNavigator {
             .map(|(i, _)| i)
             .unwrap_or(0);
 
-        // 2. Pick closest caret stop horizontally on that line
-        layout
+        // 2. Pick closest caret stop horizontally on that line and preserve soft-wrap boundary affinity!
+        let byte_idx = layout
             .carets
             .iter()
             .filter(|c| c.line_index == line_idx)
             .min_by(|a, b| (a.x_pt - local_x_pt).abs().total_cmp(&(b.x_pt - local_x_pt).abs()))
             .map(|c| c.byte_index)
-            .unwrap_or(layout.lines[line_idx].byte_range.start)
+            .unwrap_or(layout.lines[line_idx].byte_range.start);
+        let affinity = if byte_idx == layout.lines[line_idx].byte_range.end
+            && line_idx + 1 < layout.lines.len()
+        {
+            CaretAffinity::Leading
+        } else {
+            CaretAffinity::Trailing
+        };
+        (byte_idx, affinity)
     }
 }

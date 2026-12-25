@@ -10,7 +10,7 @@ use pdf_core::document::{
 use pdf_core::geometry::{PagePoint, PageViewportTransform, ParagraphGeometry, RectPt};
 use pdf_core::scan::rasterize_layout_to_rgba;
 use pdf_core::typography::{
-    fit_paragraph_font_scale, shape_paragraph, CaretNavigator, CaretStop, FontCatalog,
+    fit_paragraph_font_scale, resolve_paragraph_layout, CaretNavigator, CaretStop, FontCatalog,
     FontMatchResult, ParagraphLayout, ParagraphLayoutMode,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -47,6 +47,7 @@ struct DraftUndoSnapshot {
 pub struct ParagraphEditingSession {
     pub phase: EditorSessionPhase,
     pub active_block: Option<BlockId>,
+    pub provisional_insert_page: Option<u32>,
     pub page_index: u32,
     pub engine: BlockEngineKind,
     pub clean_surface_ready: bool,
@@ -63,6 +64,7 @@ pub struct ParagraphEditingSession {
     pub draft_scan_params: ScanRepairParams,
     pub ocr_confidence: Option<f32>,
     pub font_match: Option<FontMatchResult>,
+    layout_generation: u64,
     cached_plain_text: String,
     cached_layout: Option<ParagraphLayout>,
     undo_stack: Vec<DraftUndoSnapshot>,
@@ -76,6 +78,7 @@ impl Default for ParagraphEditingSession {
         Self {
             phase: EditorSessionPhase::Idle,
             active_block: None,
+            provisional_insert_page: None,
             page_index: 0,
             engine: BlockEngineKind::NativeVector,
             clean_surface_ready: false,
@@ -92,6 +95,7 @@ impl Default for ParagraphEditingSession {
             draft_scan_params: ScanRepairParams::default(),
             ocr_confidence: None,
             font_match: None,
+            layout_generation: 0,
             cached_plain_text: String::new(),
             cached_layout: None,
             undo_stack: Vec::new(),
@@ -104,7 +108,50 @@ impl Default for ParagraphEditingSession {
 
 impl ParagraphEditingSession {
     pub fn is_active(&self) -> bool {
-        self.active_block.is_some() && self.phase != EditorSessionPhase::Idle
+        (self.active_block.is_some() || self.provisional_insert_page.is_some())
+            && self.phase != EditorSessionPhase::Idle
+    }
+
+    /// Starts a provisional blank-page paragraph insertion without committing an empty revision to
+    /// `DocumentSession` yet (so cancelling an empty insert never calls `doc.undo()` — fixes M7!).
+    pub fn begin_provisional_insert(
+        &mut self,
+        page_index: u32,
+        rect: RectPt,
+        catalog: &mut FontCatalog,
+    ) {
+        let matched = catalog.match_pdf_font("Microsoft YaHei", false, false, "中");
+        self.phase = EditorSessionPhase::Editing;
+        self.active_block = None;
+        self.provisional_insert_page = Some(page_index);
+        self.page_index = page_index;
+        self.engine = BlockEngineKind::NativeVector;
+        self.clean_surface_ready = true;
+        self.actively_typing = false;
+        self.ime.clear();
+        self.layout_mode = ParagraphLayoutMode::EditedReflow;
+        self.draft_spans = vec![RichSpan {
+            text: String::new(),
+            font_family: matched.family_name.clone(),
+            font_size_pt: 12.0,
+            color: ColorRgba::rgb(20, 24, 30),
+            bold: false,
+            italic: false,
+        }];
+        self.draft_line_height = 1.35;
+        self.draft_alignment = TextAlignment::Left;
+        self.draft_auto_shrink = false;
+        self.draft_geometry = ParagraphGeometry::from_page_rect(rect);
+        self.draft_scan_params = ScanRepairParams::default();
+        self.ocr_confidence = None;
+        self.font_match = Some(matched);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_typing_burst_sec = None;
+        self.preview_tex = None;
+        self.rebuild_layout(catalog);
+        self.caret_byte = 0;
+        self.selection_anchor_byte = None;
     }
 
     pub fn begin_editing(
@@ -162,6 +209,7 @@ impl ParagraphEditingSession {
 
         self.phase = EditorSessionPhase::Editing;
         self.active_block = Some(block_id);
+        self.provisional_insert_page = None;
         self.page_index = blk.source.page_index();
         self.engine = blk.engine;
         // Net-new inserted blocks have no underlying original glyphs to suppress, so Layer 2 is ready immediately!
@@ -288,15 +336,53 @@ impl ParagraphEditingSession {
 
     fn rebuild_layout(&mut self, catalog: &mut FontCatalog) {
         self.cached_plain_text = self.draft_spans.iter().map(|s| s.text.as_str()).collect();
-        let mut layout = shape_paragraph(
+        let mut layout = resolve_paragraph_layout(
             catalog,
             &self.draft_spans,
             self.draft_geometry.local_bounds,
             self.draft_line_height,
             self.draft_alignment,
+            self.draft_auto_shrink,
         );
         layout.mode = self.layout_mode;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
         self.cached_layout = Some(layout);
+    }
+
+    pub fn draft_as_block_content(&self) -> BlockContent {
+        if self.cached_plain_text.is_empty() {
+            BlockContent::Deleted
+        } else {
+            BlockContent::Text {
+                spans: self.draft_spans.clone(),
+                line_height_factor: self.draft_line_height,
+                alignment: self.draft_alignment,
+                auto_shrink: self.draft_auto_shrink,
+            }
+        }
+    }
+
+    /// Checks whether the active draft has any uncommitted text, formatting, alignment, geometry,
+    /// or scan-parameter difference relative to `doc` (fixes B6).
+    pub fn has_uncommitted_mutation(&self, doc: &DocumentSession) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        if self.provisional_insert_page.is_some() {
+            return !self.cached_plain_text.trim().is_empty() || self.ime.is_composing();
+        }
+        if self.ime.is_composing() {
+            return true;
+        }
+        let Some(bid) = self.active_block else {
+            return false;
+        };
+        let Some(blk) = doc.block(bid) else {
+            return false;
+        };
+        self.draft_as_block_content() != blk.current
+            || self.draft_geometry != blk.geometry
+            || self.draft_scan_params != blk.scan_params
     }
 
     fn template_span_at_byte(&self, byte_offset: usize) -> RichSpan {
@@ -485,11 +571,19 @@ impl ParagraphEditingSession {
                 None
             }
             ToolbarAction::EraseScanBackgroundOnly => {
+                if self.provisional_insert_page.is_some() {
+                    self.cancel_draft();
+                    return None;
+                }
                 let id = self.active_block?;
                 self.cancel_draft();
                 doc.delete_block(id)
             }
             ToolbarAction::DeleteBlock => {
+                if self.provisional_insert_page.is_some() {
+                    self.cancel_draft();
+                    return None;
+                }
                 let id = self.active_block?;
                 self.cancel_draft();
                 doc.delete_block(id)
@@ -518,7 +612,8 @@ impl ParagraphEditingSession {
                 for sp in &mut self.draft_spans {
                     sp.font_size_pt = (sp.font_size_pt * scale).max(5.0);
                 }
-                self.draft_auto_shrink = true;
+                // One-time explicit shrink already updated span font sizes directly (fixes M10!)
+                self.draft_auto_shrink = false;
                 self.layout_mode = ParagraphLayoutMode::EditedReflow;
                 self.rebuild_layout(catalog);
                 None
@@ -625,6 +720,32 @@ impl ParagraphEditingSession {
         self.selection_anchor_byte = None;
     }
 
+    /// Handles clipboard paste while preserving normalized multiline `\n` breaks (fixes N2).
+    pub fn handle_paste_text(&mut self, pasted: &str, catalog: &mut FontCatalog) {
+        if !self.is_active() || pasted.is_empty() || self.ime.is_composing() {
+            return;
+        }
+        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+        let clean: String = normalized
+            .chars()
+            .filter(|&c| c == '\n' || !c.is_control())
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.actively_typing = true;
+        self.push_undo_checkpoint(None);
+        let target = self
+            .selected_byte_range()
+            .unwrap_or(self.caret_byte..self.caret_byte);
+        let start = target.start;
+        self.splice_rich_text(target, &clean);
+        self.layout_mode = ParagraphLayoutMode::EditedReflow;
+        self.rebuild_layout(catalog);
+        self.caret_byte = (start + clean.len()).min(self.cached_plain_text.len());
+        self.selection_anchor_byte = None;
+    }
+
     pub fn undo_draft(&mut self, catalog: &mut FontCatalog) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
@@ -670,9 +791,10 @@ impl ParagraphEditingSession {
         let cmd = modifiers.command || modifiers.ctrl;
 
         if cmd && key == egui::Key::Enter {
+            // M8: Never commit raw Pinyin preedit on Ctrl+Enter! Request OS IME resolution first.
             if self.ime.is_composing() {
-                let pending = std::mem::take(&mut self.ime.preedit);
-                self.handle_ime_event(&egui::ImeEvent::Commit(pending), catalog);
+                self.ime.interrupt_next_frame = true;
+                return None;
             }
             return self.commit_to_document(doc);
         }
@@ -901,6 +1023,7 @@ impl ParagraphEditingSession {
     pub fn cancel_draft(&mut self) {
         self.phase = EditorSessionPhase::Idle;
         self.active_block = None;
+        self.provisional_insert_page = None;
         self.clean_surface_ready = false;
         self.actively_typing = false;
         self.ime.clear();
@@ -910,29 +1033,34 @@ impl ParagraphEditingSession {
     }
 
     pub fn commit_to_document(&mut self, doc: &mut DocumentSession) -> Option<RevisionId> {
-        let id = self.active_block?;
-        if self.ime.is_composing() {
-            self.ime.clear();
+        if !self.is_active() {
+            return None;
         }
-        let new_content = if self.cached_plain_text.is_empty() {
-            if matches!(
-                doc.block(id).map(|b| &b.source),
-                Some(SourceAnchor::Inserted { .. })
-            ) {
+        // M8: Defer paragraph commit while OS IME composition is still unresolved!
+        if self.ime.is_composing() {
+            self.ime.interrupt_next_frame = true;
+            return None;
+        }
+
+        if let Some(ins_page) = self.provisional_insert_page {
+            if self.cached_plain_text.trim().is_empty() {
                 self.cancel_draft();
-                doc.undo();
                 return None;
             }
-            BlockContent::Deleted
-        } else {
-            BlockContent::Text {
-                spans: self.draft_spans.clone(),
-                line_height_factor: self.draft_line_height,
-                alignment: self.draft_alignment,
-                auto_shrink: self.draft_auto_shrink,
-            }
-        };
+            let content = self.draft_as_block_content();
+            let geom = self.draft_geometry;
+            self.cancel_draft();
+            let (_, rev) = doc.insert_new_block(ins_page, BlockEngineKind::NativeVector, content, geom);
+            return Some(rev);
+        }
 
+        let id = self.active_block?;
+        // M6: Verify target block exists before dismissing active draft!
+        doc.block(id)?;
+
+        // M7: Clearing an existing block (including previously committed Inserted blocks) explicitly
+        // sets `BlockContent::Deleted` on `id` — NEVER calling `doc.undo()`!
+        let new_content = self.draft_as_block_content();
         let geom = self.draft_geometry;
         let scan = Some(self.draft_scan_params);
         self.cancel_draft();
@@ -964,6 +1092,7 @@ impl ParagraphEditingSession {
         xform: &PageViewportTransform,
         catalog: &mut FontCatalog,
         tokens: ThemeTokens,
+        layer2_surface_painted: bool,
     ) -> egui::Rect {
         let page_rect = self.draft_geometry.page_bounds();
         let frame_screen = ViewportState::page_rect_to_screen(xform, page_rect);
@@ -1011,8 +1140,11 @@ impl ParagraphEditingSession {
             }
         }
 
-        // 3. Paint replacement glyphs ONLY once Layer 2 clean surface has swapped in (zero double-glyph ghosting!)
-        if self.should_paint_replacement_glyphs() {
+        // 3. B7 + M10: Paint replacement glyphs ONLY when Layer 2 clean surface was actually painted
+        // on this frame (or for provisional net-new insertions that have no underlying glyphs)!
+        let can_paint_glyphs = self.should_paint_replacement_glyphs()
+            && (layer2_surface_painted || self.provisional_insert_page.is_some());
+        if can_paint_glyphs {
             if let Some(layout) = &self.cached_layout {
                 let ppp = ui.ctx().pixels_per_point() as f64;
                 let eff_dpi = (72.0 * xform.zoom * ppp).clamp(72.0, 360.0);
@@ -1023,20 +1155,10 @@ impl ParagraphEditingSession {
                 };
 
                 let mut hasher = DefaultHasher::new();
-                self.cached_plain_text.hash(&mut hasher);
+                self.layout_generation.hash(&mut hasher);
                 ((eff_dpi * 4.0).round() as u32).hash(&mut hasher);
                 ((realism * 100.0).round() as u32).hash(&mut hasher);
-                ((self.draft_geometry.local_bounds.width() * 10.0).round() as i64)
-                    .hash(&mut hasher);
-                for sp in &self.draft_spans {
-                    sp.font_family.hash(&mut hasher);
-                    ((sp.font_size_pt * 10.0).round() as u32).hash(&mut hasher);
-                    sp.bold.hash(&mut hasher);
-                    sp.italic.hash(&mut hasher);
-                    sp.color.r.hash(&mut hasher);
-                    sp.color.g.hash(&mut hasher);
-                    sp.color.b.hash(&mut hasher);
-                }
+                self.draft_scan_params.grain_seed.hash(&mut hasher);
                 let key_hash = hasher.finish();
 
                 let needs_regen = self

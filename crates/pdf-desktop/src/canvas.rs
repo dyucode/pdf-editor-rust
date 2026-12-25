@@ -1,7 +1,6 @@
 use eframe::egui;
 use pdf_core::document::{
-    BlockContent, BlockEngineKind, BlockId, ColorRgba, DocumentSession, EditCapability, RichSpan,
-    TextAlignment,
+    BlockEngineKind, BlockId, DocumentSession, EditCapability,
 };
 use pdf_core::geometry::{PageBoxSpec, PagePoint, ParagraphGeometry, RectPt};
 use pdf_core::typography::FontCatalog;
@@ -35,7 +34,10 @@ pub struct CanvasUiState {
 }
 
 pub enum CanvasEvent {
-    RequestCleanSurface(BlockId),
+    RequestCleanSurface {
+        block_id: BlockId,
+        is_hover_prewarm: bool,
+    },
     RevisionChanged,
     RequestRegionRepair {
         page_rect: RectPt,
@@ -55,9 +57,26 @@ pub struct CanvasRenderContext<'a> {
     pub available_families: &'a [(String, String, bool)],
     pub base_page_tex: Option<&'a egui::TextureHandle>,
     pub original_page_tex: Option<&'a egui::TextureHandle>,
-    pub clean_surface_tex: Option<(BlockId, &'a egui::TextureHandle)>,
+    pub active_clean_tex: Option<(BlockId, &'a egui::TextureHandle)>,
+    pub prewarmed_clean_tex: Option<(BlockId, &'a egui::TextureHandle)>,
     pub state: &'a mut CanvasUiState,
     pub tokens: ThemeTokens,
+}
+
+impl<'a> CanvasRenderContext<'a> {
+    fn clean_tex_for(&self, block_id: BlockId) -> Option<&'a egui::TextureHandle> {
+        if let Some((aid, tex)) = self.active_clean_tex {
+            if aid == block_id {
+                return Some(tex);
+            }
+        }
+        if let Some((pid, tex)) = self.prewarmed_clean_tex {
+            if pid == block_id {
+                return Some(tex);
+            }
+        }
+        None
+    }
 }
 
 pub fn render_document_canvas(
@@ -96,8 +115,7 @@ pub fn render_document_canvas(
         } else if (modifiers.ctrl || modifiers.command) && scroll_delta.y.abs() > 0.1 {
             let factor = (scroll_delta.y as f64 * 0.0018).exp();
             let anchor = pointer_pos.unwrap_or(canvas_rect.center()) - canvas_rect.min.to_vec2();
-            c.viewport
-                .zoom_around_screen_point(factor, anchor);
+            c.viewport.zoom_around_screen_point(factor, anchor);
         } else if scroll_delta.length_sq() > 0.1 {
             c.viewport.pan_offset += scroll_delta;
         }
@@ -124,35 +142,267 @@ pub fn render_document_canvas(
     let page_screen_rect =
         ViewportState::page_rect_to_screen(&xform, RectPt::new(0.0, 0.0, pw_pt, ph_pt));
 
-    // 2. Paper Presentation (soft elevation shadow + crisp 1px physical border)
+    let space_pan = ui.input(|i| i.key_down(egui::Key::Space)) && !c.editor.is_active();
+    let middle_pan = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+    let is_panning_mode = c.active_tool == ActiveTool::HandPan || space_pan || middle_pan;
+
+    // 2. B7: Resolve hover, resize, clicks & active-block transitions BEFORE selecting Layer 1 vs Layer 2
+    // so clicking a pre-warmed block swaps Layer 2 and Layer 3 atomically on Frame 0!
+    c.state.hovered_block = None;
+    if !c.viewport.comparing_original && !is_panning_mode && c.active_tool == ActiveTool::Edit {
+        if let Some(pos) = pointer_pos {
+            let pt = ViewportState::screen_pos_to_page(&xform, pos);
+            for blk in c.session.blocks_on_page(c.page_index).into_iter().rev() {
+                if blk.geometry.page_bounds().expand(2.5).contains(pt) {
+                    c.state.hovered_block = Some(blk.id);
+                    break;
+                }
+            }
+        }
+
+        let mut pointer_captured_by_handle = false;
+        if c.editor.is_active() && c.editor.page_index == c.page_index {
+            let cur_frame_scr =
+                ViewportState::page_rect_to_screen(&xform, c.editor.draft_geometry.page_bounds());
+            let handles = compute_adaptive_handles(cur_frame_scr, c.editor.actively_typing);
+
+            if let Some(pos) = pointer_pos {
+                if let Some(hit_h) = handles.iter().find(|h| h.hit_rect.contains(pos)) {
+                    ui.ctx().set_cursor_icon(hit_h.kind.cursor_icon());
+                    pointer_captured_by_handle = true;
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        c.editor.record_external_geometry_checkpoint();
+                        c.editor.phase = EditorSessionPhase::Resizing;
+                        c.state.resize_drag = Some(ActiveResizeDrag {
+                            handle: hit_h.kind,
+                            start_pointer_page: ViewportState::screen_pos_to_page(&xform, pos),
+                            start_rect_page: c.editor.draft_geometry.page_bounds(),
+                        });
+                    }
+                }
+            }
+
+            if let (Some(drag), Some(pos)) = (c.state.resize_drag, pointer_pos) {
+                pointer_captured_by_handle = true;
+                ui.ctx().set_cursor_icon(drag.handle.cursor_icon());
+                let now_pt = ViewportState::screen_pos_to_page(&xform, pos);
+                let dx = now_pt.x - drag.start_pointer_page.x;
+                let dy = now_pt.y - drag.start_pointer_page.y;
+                let mut r = drag.start_rect_page;
+                match drag.handle {
+                    ResizeHandleKind::MoveGrip => {
+                        r.x0 += dx;
+                        r.x1 += dx;
+                        r.y0 += dy;
+                        r.y1 += dy;
+                    }
+                    ResizeHandleKind::East => r.x1 = (r.x1 + dx).max(r.x0 + 28.0),
+                    ResizeHandleKind::West => r.x0 = (r.x0 + dx).min(r.x1 - 28.0),
+                    ResizeHandleKind::South => r.y1 = (r.y1 + dy).max(r.y0 + 14.0),
+                    ResizeHandleKind::North => r.y0 = (r.y0 + dy).min(r.y1 - 14.0),
+                    ResizeHandleKind::SouthEast => {
+                        r.x1 = (r.x1 + dx).max(r.x0 + 28.0);
+                        r.y1 = (r.y1 + dy).max(r.y1 - r.y1 + r.y0 + 14.0);
+                    }
+                    ResizeHandleKind::NorthEast => {
+                        r.x1 = (r.x1 + dx).max(r.x0 + 28.0);
+                        r.y0 = (r.y0 + dy).min(r.y1 - 14.0);
+                    }
+                    ResizeHandleKind::SouthWest => {
+                        r.x0 = (r.x0 + dx).min(r.x1 - 28.0);
+                        r.y1 = (r.y1 + dy).max(r.y0 + 14.0);
+                    }
+                    ResizeHandleKind::NorthWest => {
+                        r.x0 = (r.x0 + dx).min(r.x1 - 28.0);
+                        r.y0 = (r.y0 + dy).min(r.y1 - 14.0);
+                    }
+                }
+                if drag.handle == ResizeHandleKind::SouthEast {
+                    r.y1 = (drag.start_rect_page.y1 + dy).max(r.y0 + 14.0);
+                }
+                c.editor
+                    .update_geometry_live(ParagraphGeometry::from_page_rect(r), c.catalog);
+                if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                    c.state.resize_drag = None;
+                    c.editor.phase = EditorSessionPhase::Editing;
+                }
+            }
+        }
+
+        let pointer_in_toolbar = pointer_pos.is_some_and(|pos| {
+            c.state
+                .toolbar_anchor
+                .is_some_and(|a| a.rect.expand(8.0).contains(pos))
+        });
+
+        if !pointer_captured_by_handle && !pointer_in_toolbar {
+            if resp.triple_clicked() && c.editor.is_active() {
+                c.editor.select_all_paragraph();
+            } else if resp.double_clicked() {
+                if let Some(pos) = pointer_pos {
+                    let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                    if c.editor.is_active()
+                        && c.editor
+                            .draft_geometry
+                            .page_bounds()
+                            .expand(4.0)
+                            .contains(pt)
+                    {
+                        c.editor.select_word_at_caret();
+                    } else if c.state.hovered_block.is_none()
+                        && RectPt::new(0.0, 0.0, pw_pt, ph_pt).contains(pt)
+                    {
+                        // M7: Provisional blank-page paragraph insertion (commits to DocumentSession only when non-empty!)
+                        if c.editor.is_active() {
+                            if c.editor.commit_to_document(c.session).is_some() {
+                                events.push(CanvasEvent::RevisionChanged);
+                            }
+                        }
+                        let new_rect = RectPt::new(
+                            pt.x.clamp(24.0, (pw_pt - 160.0).max(24.0)),
+                            (pt.y - 8.0).clamp(16.0, (ph_pt - 36.0).max(16.0)),
+                            (pt.x + 220.0).min(pw_pt - 24.0),
+                            (pt.y + 26.0).min(ph_pt - 16.0),
+                        );
+                        c.editor
+                            .begin_provisional_insert(c.page_index, new_rect, c.catalog);
+                        c.state.toolbar_anchor = None;
+                    }
+                }
+            } else if resp.clicked_by(egui::PointerButton::Primary)
+                || resp.drag_started_by(egui::PointerButton::Primary)
+            {
+                if let Some(pos) = pointer_pos {
+                    let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                    let shift = ui.input(|i| i.modifiers.shift);
+
+                    if c.editor.is_active()
+                        && c.editor.page_index == c.page_index
+                        && c.editor
+                            .draft_geometry
+                            .page_bounds()
+                            .expand(3.0)
+                            .contains(pt)
+                    {
+                        c.editor.place_caret_from_page_point(pt, shift);
+                        c.state.text_drag_selecting =
+                            resp.drag_started_by(egui::PointerButton::Primary);
+                    } else if let Some(target_id) = c.state.hovered_block {
+                        let cap = c.session.block(target_id).map(|b| b.capability);
+                        match cap {
+                            Some(cap) if cap.is_directly_editable() => {
+                                if c.editor.is_active()
+                                    && c.editor.active_block != Some(target_id)
+                                {
+                                    if c.editor.ime.is_composing() {
+                                        events.push(CanvasEvent::StatusNotice(
+                                            "请先确认当前输入法候选词后再切换段落".into(),
+                                        ));
+                                    } else {
+                                        let changed =
+                                            c.editor.commit_to_document(c.session).is_some();
+                                        if changed {
+                                            events.push(CanvasEvent::RevisionChanged);
+                                        }
+                                        c.editor.begin_editing(c.session, target_id, c.catalog);
+                                        if !changed && c.clean_tex_for(target_id).is_some() {
+                                            c.editor.notify_clean_surface_ready(target_id);
+                                        } else {
+                                            events.push(CanvasEvent::RequestCleanSurface {
+                                                block_id: target_id,
+                                                is_hover_prewarm: false,
+                                            });
+                                        }
+                                        c.state.toolbar_anchor = None;
+                                        c.editor.place_caret_from_page_point(pt, false);
+                                        c.state.text_drag_selecting =
+                                            resp.drag_started_by(egui::PointerButton::Primary);
+                                    }
+                                } else if !c.editor.is_active() {
+                                    c.editor.begin_editing(c.session, target_id, c.catalog);
+                                    if c.clean_tex_for(target_id).is_some() {
+                                        c.editor.notify_clean_surface_ready(target_id);
+                                    } else {
+                                        events.push(CanvasEvent::RequestCleanSurface {
+                                            block_id: target_id,
+                                            is_hover_prewarm: false,
+                                        });
+                                    }
+                                    c.state.toolbar_anchor = None;
+                                    c.editor.place_caret_from_page_point(pt, false);
+                                    c.state.text_drag_selecting =
+                                        resp.drag_started_by(egui::PointerButton::Primary);
+                                }
+                            }
+                            Some(EditCapability::ManualRegionOnly) => {
+                                events.push(CanvasEvent::StatusNotice(
+                                    "此区域为旋转/转曲或自定义编码文字，请切换顶部「框选修复」工具进行识别或背景修复"
+                                        .into(),
+                                ));
+                            }
+                            Some(EditCapability::ViewOnly) => {
+                                events.push(CanvasEvent::StatusNotice(
+                                    "此文字用作 PDF 蒙版裁剪路径 (Tr=4..7)，为保护版面已设为只读".into(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    } else if c.editor.is_active() {
+                        if c.editor.ime.is_composing() {
+                            // Interrupt IME preedit only without discarding draft!
+                            c.editor.ime.clear();
+                            c.editor.ime.interrupt_next_frame = true;
+                            c.editor.phase = EditorSessionPhase::Editing;
+                        } else {
+                            if c.editor.click_empty_canvas(c.session).is_some() {
+                                events.push(CanvasEvent::RevisionChanged);
+                            }
+                            c.state.toolbar_anchor = None;
+                        }
+                    }
+                }
+            }
+
+            if c.state.text_drag_selecting && resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some(pos) = pointer_pos {
+                    let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                    c.editor.place_caret_from_page_point(pt, true);
+                }
+            }
+            if resp.drag_stopped() {
+                c.state.text_drag_selecting = false;
+            }
+        }
+    }
+
+    // 3. Paper Presentation & Atomic Layer 1 / Layer 2 Selection (computed AFTER click transitions!)
     for (spread, alpha) in [(10.0f32, 22u8), (4.0, 38), (1.5, 52)] {
         painter.rect_filled(
-            page_screen_rect.expand(spread).translate(egui::vec2(0.0, spread * 0.45)),
+            page_screen_rect
+                .expand(spread)
+                .translate(egui::vec2(0.0, spread * 0.45)),
             egui::CornerRadius::same(3),
             egui::Color32::from_black_alpha(if c.tokens.is_dark { alpha + 35 } else { alpha }),
         );
     }
     painter.rect_filled(page_screen_rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
 
-    // 3. Layer 1 & Layer 2 Atomic Surface Selection
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let mut painted_clean_surface = false;
     if c.viewport.comparing_original {
         if let Some(orig_tex) = c.original_page_tex.or(c.base_page_tex) {
             painter.image(orig_tex.id(), page_screen_rect, uv, egui::Color32::WHITE);
         }
     } else {
-        let mut painted_clean = false;
         if c.editor.should_paint_replacement_glyphs() {
-            if let (Some(active_id), Some((clean_id, clean_tex))) =
-                (c.editor.active_block, c.clean_surface_tex)
-            {
-                if active_id == clean_id {
+            if let Some(active_id) = c.editor.active_block {
+                if let Some(clean_tex) = c.clean_tex_for(active_id) {
                     painter.image(clean_tex.id(), page_screen_rect, uv, egui::Color32::WHITE);
-                    painted_clean = true;
+                    painted_clean_surface = true;
                 }
             }
         }
-        if !painted_clean {
+        if !painted_clean_surface {
             if let Some(base_tex) = c.base_page_tex {
                 painter.image(base_tex.id(), page_screen_rect, uv, egui::Color32::WHITE);
             }
@@ -166,7 +416,6 @@ pub fn render_document_canvas(
         egui::StrokeKind::Outside,
     );
 
-    // While holding `对比原稿`, hide all editing overlays and show comparison badge
     if c.viewport.comparing_original {
         let badge_rect = egui::Rect::from_min_size(
             egui::pos2(canvas_rect.max.x - 216.0, canvas_rect.min.y + 16.0),
@@ -193,13 +442,15 @@ pub fn render_document_canvas(
         return events;
     }
 
-    let space_pan = ui.input(|i| i.key_down(egui::Key::Space)) && !c.editor.is_active();
-    let middle_pan = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
-    if c.active_tool == ActiveTool::HandPan || space_pan || middle_pan {
-        // Still paint active editor overlay read-only if user temporarily holds middle-mouse to pan
+    if is_panning_mode {
         if c.editor.is_active() && c.editor.page_index == c.page_index {
-            c.editor
-                .paint_layer3_and_emit_ime(ui, &xform, c.catalog, c.tokens);
+            c.editor.paint_layer3_and_emit_ime(
+                ui,
+                &xform,
+                c.catalog,
+                c.tokens,
+                painted_clean_surface,
+            );
         }
         return events;
     }
@@ -211,7 +462,7 @@ pub fn render_document_canvas(
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = pointer_pos {
-                if c.editor.is_active() {
+                if c.editor.is_active() && !c.editor.ime.is_composing() {
                     if c.editor.commit_to_document(c.session).is_some() {
                         events.push(CanvasEvent::RevisionChanged);
                     }
@@ -255,19 +506,7 @@ pub fn render_document_canvas(
         return events;
     }
 
-    // 5. `编辑` Tool: Hit-test blocks, pre-warm hover clean surface, handle resize/move/caret/typing!
-    c.state.hovered_block = None;
-    if let Some(pos) = pointer_pos {
-        let pt = ViewportState::screen_pos_to_page(&xform, pos);
-        for blk in c.session.blocks_on_page(c.page_index).into_iter().rev() {
-            if blk.geometry.page_bounds().expand(2.5).contains(pt) {
-                c.state.hovered_block = Some(blk.id);
-                break;
-            }
-        }
-    }
-
-    // Subtle hover outline + pre-warm Layer 2 clean surface on hover
+    // 5. Paint hover outline & pre-warm hover clean surface without overwriting active block's clean surface!
     if let Some(hid) = c.state.hovered_block {
         if Some(hid) != c.editor.active_block {
             if let Some(blk) = c.session.block(hid) {
@@ -293,205 +532,12 @@ pub fn render_document_canvas(
                 );
                 if blk.capability.is_directly_editable() && c.state.prewarmed_block != Some(hid) {
                     c.state.prewarmed_block = Some(hid);
-                    events.push(CanvasEvent::RequestCleanSurface(hid));
-                }
-            }
-        }
-    }
-
-    // Handle active paragraph resize/move handles BEFORE click-inside/outside hit-testing
-    let mut pointer_captured_by_handle = false;
-    if c.editor.is_active() && c.editor.page_index == c.page_index {
-        let cur_frame_scr =
-            ViewportState::page_rect_to_screen(&xform, c.editor.draft_geometry.page_bounds());
-        let handles = compute_adaptive_handles(cur_frame_scr, c.editor.actively_typing);
-
-        if let Some(pos) = pointer_pos {
-            if let Some(hit_h) = handles.iter().find(|h| h.hit_rect.contains(pos)) {
-                ui.ctx().set_cursor_icon(hit_h.kind.cursor_icon());
-                pointer_captured_by_handle = true;
-                if resp.drag_started_by(egui::PointerButton::Primary) {
-                    c.editor.record_external_geometry_checkpoint();
-                    c.editor.phase = EditorSessionPhase::Resizing;
-                    c.state.resize_drag = Some(ActiveResizeDrag {
-                        handle: hit_h.kind,
-                        start_pointer_page: ViewportState::screen_pos_to_page(&xform, pos),
-                        start_rect_page: c.editor.draft_geometry.page_bounds(),
+                    events.push(CanvasEvent::RequestCleanSurface {
+                        block_id: hid,
+                        is_hover_prewarm: true,
                     });
                 }
             }
-        }
-
-        if let (Some(drag), Some(pos)) = (c.state.resize_drag, pointer_pos) {
-            pointer_captured_by_handle = true;
-            ui.ctx().set_cursor_icon(drag.handle.cursor_icon());
-            let now_pt = ViewportState::screen_pos_to_page(&xform, pos);
-            let dx = now_pt.x - drag.start_pointer_page.x;
-            let dy = now_pt.y - drag.start_pointer_page.y;
-            let mut r = drag.start_rect_page;
-            match drag.handle {
-                ResizeHandleKind::MoveGrip => {
-                    r.x0 += dx;
-                    r.x1 += dx;
-                    r.y0 += dy;
-                    r.y1 += dy;
-                }
-                ResizeHandleKind::East => r.x1 = (r.x1 + dx).max(r.x0 + 28.0),
-                ResizeHandleKind::West => r.x0 = (r.x0 + dx).min(r.x1 - 28.0),
-                ResizeHandleKind::South => r.y1 = (r.y1 + dy).max(r.y0 + 14.0),
-                ResizeHandleKind::North => r.y0 = (r.y0 + dy).min(r.y1 - 14.0),
-                ResizeHandleKind::SouthEast => {
-                    r.x1 = (r.x1 + dx).max(r.x0 + 28.0);
-                    r.y1 = (r.y1 + dy).max(r.y0 + 14.0);
-                }
-                ResizeHandleKind::NorthEast => {
-                    r.x1 = (r.x1 + dx).max(r.x0 + 28.0);
-                    r.y0 = (r.y0 + dy).min(r.y1 - 14.0);
-                }
-                ResizeHandleKind::SouthWest => {
-                    r.x0 = (r.x0 + dx).min(r.x1 - 28.0);
-                    r.y1 = (r.y1 + dy).max(r.y0 + 14.0);
-                }
-                ResizeHandleKind::NorthWest => {
-                    r.x0 = (r.x0 + dx).min(r.x1 - 28.0);
-                    r.y0 = (r.y0 + dy).min(r.y1 - 14.0);
-                }
-            }
-            c.editor
-                .update_geometry_live(ParagraphGeometry::from_page_rect(r), c.catalog);
-            if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-                c.state.resize_drag = None;
-                c.editor.phase = EditorSessionPhase::Editing;
-            }
-        }
-    }
-
-    // Primary mouse clicks / drags on canvas (when not clicking inside floating toolbar)
-    let pointer_in_toolbar = pointer_pos.is_some_and(|pos| {
-        c.state
-            .toolbar_anchor
-            .is_some_and(|a| a.rect.expand(8.0).contains(pos))
-    });
-
-    if !pointer_captured_by_handle && !pointer_in_toolbar {
-        if resp.triple_clicked() && c.editor.is_active() {
-            c.editor.select_all_paragraph();
-        } else if resp.double_clicked() {
-            if let Some(pos) = pointer_pos {
-                let pt = ViewportState::screen_pos_to_page(&xform, pos);
-                if c.editor.is_active()
-                    && c.editor
-                        .draft_geometry
-                        .page_bounds()
-                        .expand(4.0)
-                        .contains(pt)
-                {
-                    c.editor.select_word_at_caret();
-                } else if c.state.hovered_block.is_none()
-                    && RectPt::new(0.0, 0.0, pw_pt, ph_pt).contains(pt)
-                {
-                    // Double-click blank page -> insert net-new vector paragraph & begin editing!
-                    if c.editor.is_active() {
-                        let _ = c.editor.commit_to_document(c.session);
-                    }
-                    let new_rect = RectPt::new(
-                        pt.x.clamp(24.0, (pw_pt - 160.0).max(24.0)),
-                        (pt.y - 8.0).clamp(16.0, (ph_pt - 36.0).max(16.0)),
-                        (pt.x + 220.0).min(pw_pt - 24.0),
-                        (pt.y + 26.0).min(ph_pt - 16.0),
-                    );
-                    let content = BlockContent::Text {
-                        spans: vec![RichSpan {
-                            text: String::new(),
-                            font_family: "Microsoft YaHei".to_string(),
-                            font_size_pt: 12.0,
-                            color: ColorRgba::rgb(20, 24, 30),
-                            bold: false,
-                            italic: false,
-                        }],
-                        line_height_factor: 1.35,
-                        alignment: TextAlignment::Left,
-                        auto_shrink: false,
-                    };
-                    let (new_id, _) = c.session.insert_new_block(
-                        c.page_index,
-                        BlockEngineKind::NativeVector,
-                        content,
-                        ParagraphGeometry::from_page_rect(new_rect),
-                    );
-                    c.editor.begin_editing(c.session, new_id, c.catalog);
-                    c.state.toolbar_anchor = None;
-                    events.push(CanvasEvent::RevisionChanged);
-                }
-            }
-        } else if resp.clicked_by(egui::PointerButton::Primary)
-            || resp.drag_started_by(egui::PointerButton::Primary)
-        {
-            if let Some(pos) = pointer_pos {
-                let pt = ViewportState::screen_pos_to_page(&xform, pos);
-                let shift = ui.input(|i| i.modifiers.shift);
-
-                if c.editor.is_active()
-                    && c.editor.page_index == c.page_index
-                    && c.editor
-                        .draft_geometry
-                        .page_bounds()
-                        .expand(3.0)
-                        .contains(pt)
-                {
-                    c.editor.place_caret_from_page_point(pt, shift);
-                    c.state.text_drag_selecting = resp.drag_started_by(egui::PointerButton::Primary);
-                } else if let Some(target_id) = c.state.hovered_block {
-                    let cap = c.session.block(target_id).map(|b| b.capability);
-                    match cap {
-                        Some(cap) if cap.is_directly_editable() => {
-                            if c.editor.is_active() && c.editor.active_block != Some(target_id) {
-                                if c.editor.commit_to_document(c.session).is_some() {
-                                    events.push(CanvasEvent::RevisionChanged);
-                                }
-                            }
-                            if c.editor.active_block != Some(target_id) {
-                                c.editor.begin_editing(c.session, target_id, c.catalog);
-                                if c.clean_surface_tex.is_some_and(|(cid, _)| cid == target_id) {
-                                    c.editor.notify_clean_surface_ready(target_id);
-                                } else {
-                                    events.push(CanvasEvent::RequestCleanSurface(target_id));
-                                }
-                                c.state.toolbar_anchor = None;
-                            }
-                            c.editor.place_caret_from_page_point(pt, false);
-                            c.state.text_drag_selecting =
-                                resp.drag_started_by(egui::PointerButton::Primary);
-                        }
-                        Some(EditCapability::ManualRegionOnly) => {
-                            events.push(CanvasEvent::StatusNotice(
-                                "此区域为曲线/转曲路径，请切换顶部「框选修复」工具进行识别或背景修复".into(),
-                            ));
-                        }
-                        Some(EditCapability::ViewOnly) => {
-                            events.push(CanvasEvent::StatusNotice(
-                                "此文字用作 PDF 蒙版裁剪路径 (Tr=4..7)，为保护版面已设为只读".into(),
-                            ));
-                        }
-                        _ => {}
-                    }
-                } else if c.editor.is_active() {
-                    if c.editor.click_empty_canvas(c.session).is_some() {
-                        events.push(CanvasEvent::RevisionChanged);
-                    }
-                    c.state.toolbar_anchor = None;
-                }
-            }
-        }
-
-        if c.state.text_drag_selecting && resp.dragged_by(egui::PointerButton::Primary) {
-            if let Some(pos) = pointer_pos {
-                let pt = ViewportState::screen_pos_to_page(&xform, pos);
-                c.editor.place_caret_from_page_point(pt, true);
-            }
-        }
-        if resp.drag_stopped() {
-            c.state.text_drag_selecting = false;
         }
     }
 
@@ -507,7 +553,8 @@ pub fn render_document_canvas(
                     c.editor.handle_text_insert(txt, now_sec, c.catalog);
                 }
                 egui::Event::Paste(pasted) => {
-                    c.editor.handle_text_insert(pasted, now_sec, c.catalog);
+                    // N2: Preserve normalized multiline paragraph breaks on paste!
+                    c.editor.handle_paste_text(pasted, c.catalog);
                 }
                 egui::Event::Copy => {
                     if let Some(sel) = c.editor.selected_text() {
@@ -546,9 +593,13 @@ pub fn render_document_canvas(
 
     // 7. Paint Layer 3 Glyphs, Adaptive Handles, Stable Floating Toolbar & Overflow Action Bar
     if c.editor.is_active() && c.editor.page_index == c.page_index {
-        let frame_screen =
-            c.editor
-                .paint_layer3_and_emit_ime(ui, &xform, c.catalog, c.tokens);
+        let frame_screen = c.editor.paint_layer3_and_emit_ime(
+            ui,
+            &xform,
+            c.catalog,
+            c.tokens,
+            painted_clean_surface,
+        );
 
         let handles = compute_adaptive_handles(frame_screen, c.editor.actively_typing);
         let accent = if c.editor.engine == BlockEngineKind::ScannedImage {
@@ -559,12 +610,20 @@ pub fn render_document_canvas(
         for h in &handles {
             ui.painter().rect_filled(
                 h.visual_rect,
-                egui::CornerRadius::same(if h.kind == ResizeHandleKind::MoveGrip { 4 } else { 2 }),
+                egui::CornerRadius::same(if h.kind == ResizeHandleKind::MoveGrip {
+                    4
+                } else {
+                    2
+                }),
                 c.tokens.surface_elevated,
             );
             ui.painter().rect_stroke(
                 h.visual_rect,
-                egui::CornerRadius::same(if h.kind == ResizeHandleKind::MoveGrip { 4 } else { 2 }),
+                egui::CornerRadius::same(if h.kind == ResizeHandleKind::MoveGrip {
+                    4
+                } else {
+                    2
+                }),
                 egui::Stroke::new(1.4, accent),
                 egui::StrokeKind::Outside,
             );
@@ -619,7 +678,10 @@ pub fn render_document_canvas(
                 .session
                 .blocks_on_page(c.page_index)
                 .into_iter()
-                .any(|b| Some(b.id) != c.editor.active_block && b.geometry.page_bounds().intersects(&expanded_probe));
+                .any(|b| {
+                    Some(b.id) != c.editor.active_block
+                        && b.geometry.page_bounds().intersects(&expanded_probe)
+                });
             if let Some(ov_act) = render_overflow_action_bar(
                 ui.ctx(),
                 frame_screen,

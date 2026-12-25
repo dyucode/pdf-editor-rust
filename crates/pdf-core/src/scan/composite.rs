@@ -8,7 +8,6 @@ use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 
 use crate::content::interpreter::extract_page_box_spec;
-use crate::content::rewrite::{rewrite_page_streams, StreamReplacement};
 use crate::content::xobjects::{
     get_inherited_resources, get_page_content_stream_ids, resolve_dict, resolve_obj,
     resolve_page_object_id,
@@ -78,8 +77,8 @@ pub fn rasterize_layout_to_rgba(
             flags |= CacheKeyFlags::FAKE_ITALIC;
         }
 
-        let gx = (glyph.x_pt * scale) as f32;
-        let gy = (glyph.baseline_y_pt * scale) as f32;
+        let gx = ((glyph.x_pt + glyph.x_offset_pt) * scale) as f32;
+        let gy = ((glyph.baseline_y_pt - glyph.y_offset_pt) * scale) as f32;
         let (ckey, bin_x, bin_y) = CacheKey::new(
             fontdb_id,
             glyph.original_gid,
@@ -352,29 +351,8 @@ pub fn composite_scan_edits_onto_page(
     };
     let (page_w_pt, page_h_pt) = viewport.page_dimensions_pt();
 
-    // 1. Strip any stale hidden Tr=3 OCR glyphs underlying the edited scan regions
-    let mut hidden_uids: Vec<u64> = Vec::new();
-    for (blk, _) in blocks_in_z_order {
-        if let SourceAnchor::ScanRegion {
-            hidden_ocr_glyph_ids,
-            ..
-        } = &blk.source
-        {
-            hidden_uids.extend_from_slice(hidden_ocr_glyph_ids);
-        }
-    }
-    if !hidden_uids.is_empty() {
-        rewrite_page_streams(
-            doc,
-            page_index,
-            &[StreamReplacement {
-                suppressed_glyph_uids: hidden_uids,
-                replacement_ops_user_space: Vec::new(),
-            }],
-        )?;
-    }
-
-    // 2. Render composite from immutable source at source-aware resolution
+    // 1. Render composite from source raster at source-aware resolution
+    // (Note: hidden Tr=3 OCR glyphs are stripped beforehand in a single unified stream rewrite pass — fixes B4!)
     let composited = render_scan_edits_preview_from_source(
         source_page_rgb,
         page_w_pt,
@@ -383,8 +361,8 @@ pub fn composite_scan_edits_onto_page(
         catalog,
     );
 
-    // 3. Compute union bounding rect across all edited blocks (+ 4pt margin)
-    let mut union_pt: Option<RectPt> = None;
+    // 2. Partition edited scan blocks into tight, non-origin-polluted connected patch rectangles (fixes B5!)
+    let mut patch_clusters: Vec<RectPt> = Vec::new();
     for (blk, _) in blocks_in_z_order {
         let mut r = blk.geometry.page_bounds();
         if let SourceAnchor::ScanRegion {
@@ -396,102 +374,100 @@ pub fn composite_scan_edits_onto_page(
         {
             r = r.union(original_bounds);
         }
-        union_pt = Some(match union_pt {
-            Some(u) => u.union(&r),
-            None => r,
-        });
+        let expanded = RectPt::new(
+            (r.x0 - 4.0).clamp(0.0, (page_w_pt - 1.0).max(0.0)),
+            (r.y0 - 4.0).clamp(0.0, (page_h_pt - 1.0).max(0.0)),
+            (r.x1 + 4.0).clamp(1.0, page_w_pt.max(1.0)),
+            (r.y1 + 4.0).clamp(1.0, page_h_pt.max(1.0)),
+        );
+        if let Some(existing) = patch_clusters.iter_mut().find(|c| c.intersects(&expanded)) {
+            *existing = existing.union(&expanded);
+        } else {
+            patch_clusters.push(expanded);
+        }
     }
-    let patch_pt = union_pt
-        .unwrap()
-        .expand(4.0)
-        .union(&RectPt::new(0.0, 0.0, 0.0, 0.0));
-    let px0_pt = patch_pt.x0.clamp(0.0, page_w_pt - 1.0);
-    let py0_pt = patch_pt.y0.clamp(0.0, page_h_pt - 1.0);
-    let px1_pt = patch_pt.x1.clamp(px0_pt + 1.0, page_w_pt);
-    let py1_pt = patch_pt.y1.clamp(py0_pt + 1.0, page_h_pt);
 
     let (iw, ih) = (composited.width(), composited.height());
     let sx = iw as f64 / page_w_pt.max(1.0);
     let sy = ih as f64 / page_h_pt.max(1.0);
-
-    let ix0 = (px0_pt * sx).floor().max(0.0) as u32;
-    let iy0 = (py0_pt * sy).floor().max(0.0) as u32;
-    let ix1 = (px1_pt * sx).ceil().clamp((ix0 + 1) as f64, iw as f64) as u32;
-    let iy1 = (py1_pt * sy).ceil().clamp((iy0 + 1) as f64, ih as f64) as u32;
-    let sub = composited.view(ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
-
-    // Exact page-space rectangle covered by integer pixel crop `[ix0..ix1, iy0..iy1]`
-    let exact_x0_pt = ix0 as f64 / sx;
-    let exact_y0_pt = iy0 as f64 / sy;
-    let exact_x1_pt = ix1 as f64 / sx;
-    let exact_y1_pt = iy1 as f64 / sy;
-
-    // 4. Match target page dominant color space (`/DeviceGray` vs `/DeviceRGB`) and compress raw PDF samples
     let cs = detect_page_dominant_image_colorspace(doc, page_id);
-    let raw_samples: Vec<u8> = if cs == "DeviceGray" {
-        sub.pixels()
-            .map(|p| {
-                (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            })
-            .collect()
-    } else {
-        sub.into_raw()
-    };
 
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&raw_samples)
-        .map_err(|e| PdfCoreError::Scan(format!("Flate compress failed: {e}")))?;
-    let flate_bytes = enc
-        .finish()
-        .map_err(|e| PdfCoreError::Scan(format!("Flate finish failed: {e}")))?;
-
-    let patch_xobj_id = doc.add_object(Stream::new(
-        dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Image",
-            "Width" => (ix1 - ix0) as i64,
-            "Height" => (iy1 - iy0) as i64,
-            "ColorSpace" => cs,
-            "BitsPerComponent" => 8,
-            "Filter" => "FlateDecode",
-        },
-        flate_bytes,
-    ));
-
-    // Attach to an unshared Resources dictionary on `page_id` (leaving other pages' shared dicts untouched!)
     let mut res = get_inherited_resources(doc, page_id);
     let mut xdict: Dictionary = res
         .get(b"XObject")
         .ok()
         .and_then(|o| resolve_dict(doc, o).cloned())
         .unwrap_or_default();
-    let xname = format!("ImScanPatch{}", patch_xobj_id.0);
-    xdict.set(xname.as_bytes().to_vec(), Object::Reference(patch_xobj_id));
+    let mut overlay_ops = Vec::new();
+
+    for cluster_pt in patch_clusters {
+        let ix0 = (cluster_pt.x0 * sx).floor().max(0.0) as u32;
+        let iy0 = (cluster_pt.y0 * sy).floor().max(0.0) as u32;
+        let ix1 = (cluster_pt.x1 * sx).ceil().clamp((ix0 + 1) as f64, iw as f64) as u32;
+        let iy1 = (cluster_pt.y1 * sy).ceil().clamp((iy0 + 1) as f64, ih as f64) as u32;
+        let sub = composited.view(ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
+
+        let exact_x0_pt = ix0 as f64 / sx;
+        let exact_y0_pt = iy0 as f64 / sy;
+        let exact_x1_pt = ix1 as f64 / sx;
+        let exact_y1_pt = iy1 as f64 / sy;
+
+        let raw_samples: Vec<u8> = if cs == "DeviceGray" {
+            sub.pixels()
+                .map(|p| {
+                    (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                })
+                .collect()
+        } else {
+            sub.into_raw()
+        };
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_samples)
+            .map_err(|e| PdfCoreError::Scan(format!("Flate compress failed: {e}")))?;
+        let flate_bytes = enc
+            .finish()
+            .map_err(|e| PdfCoreError::Scan(format!("Flate finish failed: {e}")))?;
+
+        let patch_xobj_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => (ix1 - ix0) as i64,
+                "Height" => (iy1 - iy0) as i64,
+                "ColorSpace" => cs,
+                "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
+            },
+            flate_bytes,
+        ));
+
+        let xname = format!("ImScanPatch{}", patch_xobj_id.0);
+        xdict.set(xname.as_bytes().to_vec(), Object::Reference(patch_xobj_id));
+
+        let bl = viewport.page_to_pdf(PagePoint::new(exact_x0_pt, exact_y1_pt));
+        let br = viewport.page_to_pdf(PagePoint::new(exact_x1_pt, exact_y1_pt));
+        let tl = viewport.page_to_pdf(PagePoint::new(exact_x0_pt, exact_y0_pt));
+        let a = br.x - bl.x;
+        let b = br.y - bl.y;
+        let c = tl.x - bl.x;
+        let d = tl.y - bl.y;
+
+        overlay_ops.push(Operation::new("q", vec![]));
+        overlay_ops.push(Operation::new(
+            "cm",
+            vec![a.into(), b.into(), c.into(), d.into(), bl.x.into(), bl.y.into()],
+        ));
+        overlay_ops.push(Operation::new("Do", vec![Object::Name(xname.into_bytes())]));
+        overlay_ops.push(Operation::new("Q", vec![]));
+    }
+
     res.set("XObject", Object::Dictionary(xdict));
     if let Ok(pdict) = doc.get_dictionary_mut(page_id) {
         pdict.set("Resources", Object::Dictionary(res));
     }
-
-    // Compute PDF user-space placement matrix `[0,0]..[1,1]` -> patch corners (bottom-left origin in PDF image space!)
-    let bl = viewport.page_to_pdf(PagePoint::new(exact_x0_pt, exact_y1_pt));
-    let br = viewport.page_to_pdf(PagePoint::new(exact_x1_pt, exact_y1_pt));
-    let tl = viewport.page_to_pdf(PagePoint::new(exact_x0_pt, exact_y0_pt));
-    let a = br.x - bl.x;
-    let b = br.y - bl.y;
-    let c = tl.x - bl.x;
-    let d = tl.y - bl.y;
-
-    let overlay_ops = vec![
-        Operation::new("q", vec![]),
-        Operation::new(
-            "cm",
-            vec![a.into(), b.into(), c.into(), d.into(), bl.x.into(), bl.y.into()],
-        ),
-        Operation::new("Do", vec![Object::Name(xname.into_bytes())]),
-        Operation::new("Q", vec![]),
-    ];
 
     let stream_ids = get_page_content_stream_ids(doc, page_id);
     let overlay_bytes = Content {

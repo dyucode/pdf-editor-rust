@@ -17,6 +17,18 @@ use super::paragraph::ParagraphLayout;
 #[derive(Debug, Clone)]
 pub struct EmbeddedParagraphOps {
     pub operations_user_space: Vec<Operation>,
+    pub font_resources: Vec<(Vec<u8>, ObjectId)>,
+}
+
+fn make_six_letter_subset_prefix(seed_a: u32, seed_b: usize) -> String {
+    let mut n = (seed_a as u64).wrapping_mul(1_103_515_245).wrapping_add(seed_b as u64 * 7919 + 12345);
+    let mut s = String::with_capacity(6);
+    for _ in 0..6 {
+        let ch = (b'A' + (n % 26) as u8) as char;
+        s.push(ch);
+        n /= 26;
+    }
+    s
 }
 
 fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
@@ -132,7 +144,8 @@ fn build_and_embed_subset_face(
     } else {
         clean_ps
     };
-    let subset_base_name = format!("PDFED{}+{}", (unique_tag % 9) + 1, ps_tag);
+    let prefix6 = make_six_letter_subset_prefix(font_file_id.0, unique_tag);
+    let subset_base_name = format!("{prefix6}+{ps_tag}");
 
     let bbox = parsed_orig.global_bounding_box();
     let mut desc_dict = dictionary! {
@@ -246,6 +259,7 @@ pub fn embed_shaped_paragraph(
     if layout.glyphs.is_empty() {
         return Ok(EmbeddedParagraphOps {
             operations_user_space: Vec::new(),
+            font_resources: Vec::new(),
         });
     }
 
@@ -269,6 +283,10 @@ pub fn embed_shaped_paragraph(
 
     let font_refs: Vec<&PreparedSubsetFont> = prepared_faces.values().collect();
     attach_fonts_to_page_resources(doc, page_id, &font_refs);
+    let font_resources: Vec<(Vec<u8>, ObjectId)> = font_refs
+        .iter()
+        .map(|f| (f.resource_name.clone(), f.font_obj_id))
+        .collect();
 
     let user_unit = viewport.spec.user_unit.max(1e-6);
     let mut ops: Vec<Operation> = Vec::with_capacity(layout.glyphs.len() * 4 + 8);
@@ -312,9 +330,11 @@ pub fn embed_shaped_paragraph(
             cur_size_raw = raw_fs;
         }
 
-        // Compute baseline origin & unit orientation vectors in raw PDF user space
-        let (px0, py0) = geometry.local_to_page.apply(g.x_pt, g.baseline_y_pt);
-        let (px1, py1) = geometry.local_to_page.apply(g.x_pt + 1.0, g.baseline_y_pt);
+        // Compute baseline origin & unit orientation vectors in raw PDF user space (including shaping offsets!)
+        let eff_x = g.x_pt + g.x_offset_pt;
+        let eff_y = g.baseline_y_pt - g.y_offset_pt;
+        let (px0, py0) = geometry.local_to_page.apply(eff_x, eff_y);
+        let (px1, py1) = geometry.local_to_page.apply(eff_x + 1.0, eff_y);
         let p_origin = viewport.page_to_pdf(PagePoint::new(px0, py0));
         let p_step = viewport.page_to_pdf(PagePoint::new(px1, py1));
         let dx = p_step.x - p_origin.x;
@@ -376,6 +396,7 @@ pub fn embed_shaped_paragraph(
 
     Ok(EmbeddedParagraphOps {
         operations_user_space: ops,
+        font_resources,
     })
 }
 
@@ -603,6 +624,7 @@ mod tests {
             &[StreamReplacement {
                 suppressed_glyph_uids: glyph_ids.clone(),
                 replacement_ops_user_space: embedded.operations_user_space,
+                font_resources: embedded.font_resources,
             }],
         )
         .unwrap();
@@ -630,6 +652,139 @@ mod tests {
         assert!(
             extracted.contains("SecondClauseUntouched")
                 || extracted.contains("Second Clause Untouched")
+        );
+    }
+
+    #[test]
+    fn test_local_form_xobject_receives_subset_font_resources_and_valid_tag() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let f1 = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let form_ops = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Td", vec![20.into(), 20.into()]),
+                Operation::new("Tj", vec![Object::string_literal("FormOld")]),
+                Operation::new("ET", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 250.into(), 80.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => f1 } },
+            },
+            form_ops,
+        ));
+        let page_res = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "FmLocal" => form_id },
+        });
+        let page_ops = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![1.into(), 0.into(), 0.into(), 1.into(), 60.into(), 680.into()],
+                ),
+                Operation::new("Do", vec![Object::Name(b"FmLocal".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let cid = doc.add_object(Stream::new(dictionary! {}, page_ops));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => page_res, "Contents" => cid,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 },
+            ),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        let (mut sess, _, _) = crate::rendering::open_pdf_session(
+            crate::document::DocumentId(55),
+            raw,
+            None,
+            LayoutGranularity::Paragraph,
+        )
+        .unwrap();
+        let bid = sess.blocks_on_page(0)[0].id;
+        let geom = sess.block(bid).unwrap().geometry;
+        sess.commit_block_edit(
+            bid,
+            crate::document::BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "表单内嵌中文成功".to_string(),
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: 14.0,
+                    color: ColorRgba::rgb(180, 0, 0),
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom,
+            None,
+        );
+        let out_bytes = crate::export::materialize_revision(
+            &sess,
+            sess.current_revision(),
+            &mut catalog,
+            None,
+        )
+        .unwrap();
+
+        // N1: Verify all subset BaseFont names use strictly 6 uppercase ASCII letters before '+'
+        let reopened = Document::load_mem(&out_bytes).unwrap();
+        for (_, obj) in &reopened.objects {
+            if let Object::Dictionary(d) = obj {
+                if let Ok(bf) = d.get(b"BaseFont").and_then(|o| o.as_name()) {
+                    let s = String::from_utf8_lossy(bf);
+                    if let Some((prefix, _)) = s.split_once('+') {
+                        assert!(
+                            prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase()),
+                            "N1 failure: malformed subset prefix `{prefix}` in BaseFont `{s}`"
+                        );
+                    }
+                }
+            }
+        }
+
+        // M3: Verify hayro actually renders the red CJK glyphs inside the Form XObject!
+        let bmp =
+            crate::rendering::PageRenderer::render_full_page_pdf_bytes(&out_bytes, 0, 72.0)
+                .unwrap();
+        let mut saw_red_form_glyph = false;
+        for y in 110..160 {
+            for x in 60..250 {
+                let idx = ((y * bmp.width + x) * 4) as usize;
+                if bmp.pixels[idx] > 120 && bmp.pixels[idx + 1] < 80 {
+                    saw_red_form_glyph = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_red_form_glyph,
+            "M3 failure: subset font missing from cloned Form XObject local /Resources!"
         );
     }
 }

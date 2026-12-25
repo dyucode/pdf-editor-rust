@@ -8,12 +8,55 @@ use super::interpreter::interpret_page;
 use super::provenance::{FormInvocation, SourceGlyph};
 use super::xobjects::{get_inherited_resources, get_page_content_stream_ids, resolve_page_object_id};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StreamReplacement {
     pub suppressed_glyph_uids: Vec<u64>,
     /// Replacement operations already positioned in PDF user space.
     /// Empty when purely deleting/stripping a block or hidden OCR layer.
     pub replacement_ops_user_space: Vec<Operation>,
+    /// Subset font resource bindings `(resource_name, font_obj_id)` required by `replacement_ops_user_space`.
+    pub font_resources: Vec<(Vec<u8>, ObjectId)>,
+}
+
+fn attach_font_bindings_to_form_stream(
+    doc: &mut Document,
+    form_stream_id: ObjectId,
+    bindings: &[(Vec<u8>, ObjectId)],
+) {
+    if bindings.is_empty() {
+        return;
+    }
+    let existing_res = doc
+        .get_object(form_stream_id)
+        .and_then(|o| o.as_stream())
+        .ok()
+        .and_then(|s| s.dict.get(b"Resources").ok())
+        .and_then(|r| match r {
+            Object::Dictionary(d) => Some(d.clone()),
+            Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut res = existing_res;
+    let mut font_dict = res
+        .get(b"Font")
+        .ok()
+        .and_then(|f| match f {
+            Object::Dictionary(d) => Some(d.clone()),
+            Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    for (name, fid) in bindings {
+        font_dict.set(name.clone(), Object::Reference(*fid));
+    }
+    res.set("Font", Object::Dictionary(font_dict));
+
+    if let Ok(Object::Stream(form_stream)) = doc.get_object_mut(form_stream_id) {
+        form_stream.dict.set("Resources", Object::Dictionary(res));
+    }
 }
 
 fn ensure_page_owns_top_stream(doc: &mut Document, page_id: ObjectId, stream_id: ObjectId) -> ObjectId {
@@ -240,6 +283,7 @@ pub fn rewrite_page_streams(
         orig_stream_id: ObjectId,
         orig_path: Vec<FormInvocation>,
         suppressed_uids: HashSet<u64>,
+        font_bindings: Vec<(Vec<u8>, ObjectId)>,
         // Keyed by anchor operator_index -> list of (stream_ctm, replacement_ops)
         insertions_at_anchor: BTreeMap<usize, Vec<(crate::geometry::Affine2D, Vec<Operation>)>>,
     }
@@ -280,23 +324,39 @@ pub fn rewrite_page_streams(
             continue;
         }
 
-        // Resolve target stream (cloning shared Form chains on demand)
-        let anchor_glyph = matched.iter().max_by_key(|g| g.operator_index).unwrap();
-        let resolved_sid = if anchor_glyph.invocation_path.is_empty() {
+        // Partition suppression across EVERY stream/Form invocation covered by `matched` (fixes M2!)
+        for g in &matched {
+            let sid = if g.invocation_path.is_empty() {
+                ensure_page_owns_top_stream(doc, page_id, g.stream_id)
+            } else {
+                clone_form_invocation_chain_cow(doc, page_id, &g.invocation_path, &mut cow_cache)?
+            };
+            let plan = plans.entry(sid).or_default();
+            plan.orig_stream_id = g.stream_id;
+            plan.orig_path = g.invocation_path.clone();
+            plan.suppressed_uids.insert(g.glyph_uid);
+        }
+
+        // Emit logical replacement operations once at the primary drawing-order anchor glyph
+        let anchor_glyph = matched.iter().max_by_key(|g| g.draw_sequence).unwrap();
+        let anchor_sid = if anchor_glyph.invocation_path.is_empty() {
             ensure_page_owns_top_stream(doc, page_id, anchor_glyph.stream_id)
         } else {
-            clone_form_invocation_chain_cow(doc, page_id, &anchor_glyph.invocation_path, &mut cow_cache)?
+            clone_form_invocation_chain_cow(
+                doc,
+                page_id,
+                &anchor_glyph.invocation_path,
+                &mut cow_cache,
+            )?
         };
 
-        let plan = plans.entry(resolved_sid).or_default();
-        plan.orig_stream_id = anchor_glyph.stream_id;
-        plan.orig_path = anchor_glyph.invocation_path.clone();
-        for g in &matched {
-            if g.stream_id == anchor_glyph.stream_id && g.invocation_path == anchor_glyph.invocation_path {
-                plan.suppressed_uids.insert(g.glyph_uid);
-            }
-        }
         if !rep.replacement_ops_user_space.is_empty() {
+            let plan = plans.entry(anchor_sid).or_default();
+            plan.orig_stream_id = anchor_glyph.stream_id;
+            plan.orig_path = anchor_glyph.invocation_path.clone();
+            if !anchor_glyph.invocation_path.is_empty() {
+                plan.font_bindings.extend(rep.font_resources.iter().cloned());
+            }
             plan.insertions_at_anchor
                 .entry(anchor_glyph.operator_index)
                 .or_default()
@@ -308,6 +368,9 @@ pub fn rewrite_page_streams(
     }
 
     for (target_sid, plan) in plans {
+        if !plan.orig_path.is_empty() && !plan.font_bindings.is_empty() {
+            attach_font_bindings_to_form_stream(doc, target_sid, &plan.font_bindings);
+        }
         let stream_glyphs: Vec<&SourceGlyph> = interpreted
             .glyphs
             .iter()
@@ -570,6 +633,7 @@ mod tests {
             &[StreamReplacement {
                 suppressed_glyph_uids: old_uids,
                 replacement_ops_user_space: vec![],
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -690,6 +754,7 @@ mod tests {
             &[StreamReplacement {
                 suppressed_glyph_uids: uids_p1,
                 replacement_ops_user_space: replacement_ops,
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -762,6 +827,7 @@ mod tests {
                     Operation::new("Tj", vec![Object::string_literal("ReplacedBody")]),
                     Operation::new("ET", vec![]),
                 ],
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -860,6 +926,7 @@ mod tests {
             &[StreamReplacement {
                 suppressed_glyph_uids: hidden_ocr_glyph_ids.clone(),
                 replacement_ops_user_space: vec![],
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -897,6 +964,169 @@ mod tests {
             blocks.len(),
             2,
             "Table border failed to prevent cross-cell paragraph merge"
+        );
+    }
+
+    #[test]
+    fn test_helvetica_afm_widths_multistream_and_rotated_classification() {
+        // 1. M1: Unembedded Type1 Helvetica 'WWW' width is 3 * 944 = 2832 thousandths (not 3 * 833 = 2499!)
+        // Verify hayro-rendered pixel column of 'I' after 'WWW' stays within <= 1 px at 144 DPI when 'WWW' is suppressed!
+        let ops_w = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 18.into()]),
+            Operation::new("Td", vec![60.into(), 720.into()]),
+            Operation::new("Tj", vec![Object::string_literal("WWWI")]),
+            Operation::new("ET", vec![]),
+        ];
+        let (mut doc_w, _) = make_base_pdf_with_helvetica(ops_w);
+        let mut orig_bytes = Vec::new();
+        doc_w.save_to(&mut orig_bytes).unwrap();
+
+        let ip_before = interpret_page(&doc_w, 0).unwrap();
+        let w_uids: Vec<u64> = ip_before
+            .glyphs
+            .iter()
+            .filter(|g| g.unicode == "W")
+            .map(|g| g.glyph_uid)
+            .collect();
+        assert_eq!(w_uids.len(), 3);
+
+        rewrite_page_streams(
+            &mut doc_w,
+            0,
+            &[StreamReplacement {
+                suppressed_glyph_uids: w_uids,
+                replacement_ops_user_space: vec![],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let mut after_bytes = Vec::new();
+        doc_w.save_to(&mut after_bytes).unwrap();
+
+        let bmp_orig =
+            crate::rendering::PageRenderer::render_full_page_pdf_bytes(&orig_bytes, 0, 144.0)
+                .unwrap();
+        let bmp_after =
+            crate::rendering::PageRenderer::render_full_page_pdf_bytes(&after_bytes, 0, 144.0)
+                .unwrap();
+        let rightmost_dark_x = |bmp: &crate::rendering::RgbaBitmap| -> u32 {
+            let mut max_x = 0;
+            for y in 210..260 {
+                for x in 100..400 {
+                    let idx = ((y * bmp.width + x) * 4) as usize;
+                    if bmp.pixels[idx] < 120 {
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            max_x
+        };
+        let x_orig = rightmost_dark_x(&bmp_orig);
+        let x_after = rightmost_dark_x(&bmp_after);
+        assert!(
+            x_orig.abs_diff(x_after) <= 1,
+            "M1 failure: surviving 'I' drifted after suppressing 'WWW': orig_px={x_orig}, after_px={x_after}"
+        );
+
+        // 2. M2: Split content streams `/Contents [s1, s2]` continuing one text block + M9 rotated 90-deg label
+        let mut doc_ms = Document::with_version("1.7");
+        let pages_id = doc_ms.new_object_id();
+        let f1 = doc_ms.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let res_id = doc_ms.add_object(dictionary! { "Font" => dictionary! { "F1" => f1 } });
+        let s1 = doc_ms.add_object(Stream::new(
+            dictionary! {},
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![60.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("PartOne ")]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let s2 = doc_ms.add_object(Stream::new(
+            dictionary! {},
+            Content {
+                operations: vec![
+                    Operation::new("Tj", vec![Object::string_literal("PartTwo")]),
+                    Operation::new("ET", vec![]),
+                    // 90-deg vertical rotated side label
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new(
+                        "Tm",
+                        vec![0.into(), 1.into(), (-1).into(), 0.into(), 30.into(), 400.into()],
+                    ),
+                    Operation::new("Tj", vec![Object::string_literal("SideRotatedLabel")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let pid = doc_ms.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id,
+            "Contents" => vec![s1.into(), s2.into()],
+        });
+        doc_ms.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![pid.into()], "Count" => 1 },
+            ),
+        );
+        let cat = doc_ms.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc_ms.trailer.set("Root", cat);
+
+        let ip_ms = interpret_page(&doc_ms, 0).unwrap();
+        let blocks_ms = reconstruct_paragraphs(&ip_ms, LayoutGranularity::Paragraph, 1);
+        let rot_blk = blocks_ms
+            .iter()
+            .find(|b| b.current.plain_text().contains("SideRotatedLabel"))
+            .expect("rotated block should be detected");
+        assert_eq!(
+            rot_blk.capability,
+            EditCapability::ManualRegionOnly,
+            "M9 failure: 90-deg rotated text should be ManualRegionOnly until rotated reflow is supported"
+        );
+
+        let split_blk = blocks_ms
+            .iter()
+            .find(|b| b.current.plain_text().contains("PartOne"))
+            .unwrap();
+        assert!(
+            split_blk.current.plain_text().contains("PartTwo"),
+            "M2 failure: BT..ET split across /Contents streams lost Tlm/Tm continuity"
+        );
+        let SourceAnchor::NativeGlyphs { glyph_ids, .. } = &split_blk.source else {
+            panic!("expected NativeGlyphs");
+        };
+        rewrite_page_streams(
+            &mut doc_ms,
+            0,
+            &[StreamReplacement {
+                suppressed_glyph_uids: glyph_ids.clone(),
+                replacement_ops_user_space: vec![],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let after_ms: String = interpret_page(&doc_ms, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.unicode)
+            .collect();
+        assert!(
+            !after_ms.contains("PartOne") && !after_ms.contains("PartTwo"),
+            "M2 failure: multi-stream suppression left partial text behind: {after_ms}"
         );
     }
 }

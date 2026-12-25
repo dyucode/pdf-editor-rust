@@ -99,6 +99,7 @@ struct InterpreterCtx<'a> {
 }
 
 impl<'a> InterpreterCtx<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn interpret_stream_ops(
         &mut self,
         stream_id: ObjectId,
@@ -106,11 +107,11 @@ impl<'a> InterpreterCtx<'a> {
         resources: &Dictionary,
         gs: &mut GraphicsState,
         gs_stack: &mut Vec<GraphicsState>,
+        mut text_matrices: &mut TextMatrices,
         invocation_path: &[FormInvocation],
         depth: usize,
     ) {
         let fonts = parse_fonts_from_resources(self.doc, resources);
-        let mut text_matrices = TextMatrices::default();
         let mut current_subpath: Vec<(f64, f64)> = Vec::new();
         let mut pending_segments: Vec<((f64, f64), (f64, f64))> = Vec::new();
 
@@ -448,6 +449,7 @@ impl<'a> InterpreterCtx<'a> {
                 text_matrix_user: user_tm,
                 stream_ctm: gs.ctm,
                 advance_text_space: tx,
+                has_authoritative_advance: font.has_authoritative_widths,
                 page_quad,
                 draw_sequence: seq,
             });
@@ -551,12 +553,14 @@ impl<'a> InterpreterCtx<'a> {
                     do_operator_index: do_op_idx,
                 });
                 let mut sub_stack = Vec::new();
+                let mut sub_tm = TextMatrices::default();
                 self.interpret_stream_ops(
                     target_ref,
                     &decoded.operations,
                     &form_res,
                     &mut sub_gs,
                     &mut sub_stack,
+                    &mut sub_tm,
                     &next_path,
                     depth + 1,
                 );
@@ -592,6 +596,7 @@ pub fn interpret_page(doc: &Document, page_index: u32) -> Result<InterpretedPage
 
     let mut gs = GraphicsState::default();
     let mut gs_stack = Vec::new();
+    let mut page_text_matrices = TextMatrices::default();
     for sid in stream_ids {
         let stream = doc
             .get_object(sid)
@@ -602,7 +607,16 @@ pub fn interpret_page(doc: &Document, page_index: u32) -> Result<InterpretedPage
             .unwrap_or_else(|_| stream.content.clone());
         let decoded = Content::decode(&raw)
             .map_err(|e| PdfCoreError::Parse(format!("Failed decoding stream {sid:?}: {e}")))?;
-        ctx.interpret_stream_ops(sid, &decoded.operations, &resources, &mut gs, &mut gs_stack, &[], 0);
+        ctx.interpret_stream_ops(
+            sid,
+            &decoded.operations,
+            &resources,
+            &mut gs,
+            &mut gs_stack,
+            &mut page_text_matrices,
+            &[],
+            0,
+        );
     }
 
     Ok(InterpretedPage {

@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
 use uuid::Uuid;
 
-use crate::document::{DocumentSession, RevisionId};
+use crate::document::{DocumentId, DocumentSession, RevisionId};
 use crate::typography::FontCatalog;
 use crate::{PdfCoreError, Result};
 
@@ -33,12 +33,30 @@ impl FileFingerprint {
 
 #[derive(Debug, Clone)]
 pub struct SaveOutcome {
+    pub doc_id: DocumentId,
+    pub request_seq: u64,
     pub saved_revision: RevisionId,
     pub new_fingerprint: FileFingerprint,
     pub bytes_written: usize,
 }
 
+#[derive(Debug, Clone)]
+enum StoredSaveError {
+    ExternalModification,
+    Other(String),
+}
+
+impl StoredSaveError {
+    fn into_core_error(self) -> PdfCoreError {
+        match self {
+            Self::ExternalModification => PdfCoreError::ExternalModification,
+            Self::Other(msg) => PdfCoreError::Parse(msg),
+        }
+    }
+}
+
 struct PendingSave {
+    request_seq: u64,
     session: DocumentSession,
     expected_baseline: Option<FileFingerprint>,
 }
@@ -46,8 +64,10 @@ struct PendingSave {
 #[derive(Default)]
 struct SlotState {
     writing: bool,
-    latest_written_rev: Option<RevisionId>,
-    latest_outcome: Option<std::result::Result<SaveOutcome, String>>,
+    latest_completed_seq: u64,
+    last_consumed_baseline: Option<FileFingerprint>,
+    last_written_fingerprint: Option<FileFingerprint>,
+    latest_outcome: Option<std::result::Result<SaveOutcome, StoredSaveError>>,
     pending: Option<PendingSave>,
 }
 
@@ -71,20 +91,27 @@ fn normalize_dest_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn verify_expected_baseline(
+    target_path: &Path,
+    expected_baseline: Option<FileFingerprint>,
+) -> Result<()> {
+    if let Some(expected) = expected_baseline {
+        match FileFingerprint::from_path(target_path) {
+            Some(actual) if actual == expected => Ok(()),
+            _ => Err(PdfCoreError::ExternalModification),
+        }
+    } else {
+        Ok(())
+    }
+}
+
 fn execute_atomic_write(
+    request_seq: u64,
     session: &DocumentSession,
     target_path: &Path,
     expected_baseline: Option<FileFingerprint>,
 ) -> Result<SaveOutcome> {
-    if let Some(expected) = expected_baseline {
-        if target_path.exists() {
-            if let Some(actual) = FileFingerprint::from_path(target_path) {
-                if actual != expected {
-                    return Err(PdfCoreError::ExternalModification);
-                }
-            }
-        }
-    }
+    verify_expected_baseline(target_path, expected_baseline)?;
 
     let parent_dir = target_path
         .parent()
@@ -116,6 +143,8 @@ fn execute_atomic_write(
         file.write_all(&pdf_bytes)?;
         file.sync_all()?;
         drop(file);
+        // B2: Re-verify destination fingerprint immediately before atomic rename!
+        verify_expected_baseline(target_path, expected_baseline)?;
         fs::rename(&tmp_path, target_path)?;
         Ok(())
     })();
@@ -131,21 +160,38 @@ fn execute_atomic_write(
     });
 
     Ok(SaveOutcome {
+        doc_id: session.doc_id,
+        request_seq,
         saved_revision: rev,
         new_fingerprint: new_fp,
         bytes_written: pdf_bytes.len(),
     })
 }
 
-#[derive(Default)]
 pub struct SaveCoordinator {
     slots: Mutex<HashMap<PathBuf, Arc<DestinationSlot>>>,
     inflight_count: AtomicUsize,
+    next_seq: AtomicU64,
+}
+
+impl Default for SaveCoordinator {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            inflight_count: AtomicUsize::new(0),
+            next_seq: AtomicU64::new(1),
+        }
+    }
 }
 
 impl SaveCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Allocates a strictly monotonic save request sequence synchronously at user action time (fixes B1).
+    pub fn allocate_request_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn has_inflight_saves(&self) -> bool {
@@ -158,35 +204,56 @@ impl SaveCoordinator {
         target_path: &Path,
         expected_baseline: Option<FileFingerprint>,
     ) -> Result<SaveOutcome> {
+        let seq = self.allocate_request_seq();
+        self.save_session_with_seq(seq, session_snapshot, target_path, expected_baseline)
+    }
+
+    pub fn save_session_with_seq(
+        &self,
+        request_seq: u64,
+        session_snapshot: DocumentSession,
+        target_path: &Path,
+        mut expected_baseline: Option<FileFingerprint>,
+    ) -> Result<SaveOutcome> {
         let key = normalize_dest_key(target_path);
         let slot = {
             let mut map = self.slots.lock().unwrap();
             map.entry(key).or_default().clone()
         };
 
-        let req_rev = session_snapshot.current_revision();
         let mut guard = slot.state.lock().unwrap();
 
-        // Never overwrite an already-written newer revision on the same DocumentId!
-        if !guard.writing {
-            if let Some(written_rev) = guard.latest_written_rev {
-                if written_rev > req_rev {
-                    if let Some(Ok(prev_ok)) = &guard.latest_outcome {
-                        return Ok(prev_ok.clone());
-                    }
+        // Advance caller's baseline if an earlier save from this coordinator ALREADY consumed that exact baseline!
+        if let (Some(req_base), Some(prev_base), Some(prev_written)) = (
+            expected_baseline,
+            guard.last_consumed_baseline,
+            guard.last_written_fingerprint,
+        ) {
+            if req_base == prev_base {
+                expected_baseline = Some(prev_written);
+            }
+        }
+
+        // B1: Only short-circuit if an out-of-order thread arrives AFTER a strictly newer `request_seq`
+        // for the SAME `DocumentId` has already completed! Saving after Undo allocates a LARGER `request_seq`,
+        // so it NEVER short-circuits!
+        if !guard.writing && guard.latest_completed_seq > request_seq {
+            if let Some(Ok(prev_ok)) = &guard.latest_outcome {
+                if prev_ok.doc_id == session_snapshot.doc_id {
+                    return Ok(prev_ok.clone());
                 }
             }
         }
 
         if guard.writing {
-            // Coalesce onto pending slot if this request is newer or equal
             let replace_pending = guard
                 .pending
                 .as_ref()
-                .map(|p| req_rev >= p.session.current_revision())
+                .map(|p| request_seq >= p.request_seq)
                 .unwrap_or(true);
             if replace_pending {
                 guard.pending = Some(PendingSave {
+                    request_seq,
                     session: session_snapshot,
                     expected_baseline,
                 });
@@ -196,7 +263,7 @@ impl SaveCoordinator {
             }
             return match &guard.latest_outcome {
                 Some(Ok(ok)) => Ok(ok.clone()),
-                Some(Err(msg)) => Err(PdfCoreError::Parse(msg.clone())),
+                Some(Err(err)) => Err(err.clone().into_core_error()),
                 None => Err(PdfCoreError::Parse("Save coordinator empty outcome".into())),
             };
         }
@@ -204,38 +271,45 @@ impl SaveCoordinator {
         guard.writing = true;
         self.inflight_count.fetch_add(1, Ordering::SeqCst);
         let mut cur_job = PendingSave {
+            request_seq,
             session: session_snapshot,
             expected_baseline,
         };
         drop(guard);
 
         loop {
+            let consumed_base = cur_job.expected_baseline;
             let res = execute_atomic_write(
+                cur_job.request_seq,
                 &cur_job.session,
                 target_path,
-                cur_job.expected_baseline,
+                consumed_base,
             );
 
             let mut guard = slot.state.lock().unwrap();
             match &res {
                 Ok(outcome) => {
-                    guard.latest_written_rev = Some(outcome.saved_revision);
+                    guard.latest_completed_seq = outcome.request_seq;
+                    guard.last_consumed_baseline = consumed_base;
+                    guard.last_written_fingerprint = Some(outcome.new_fingerprint);
                     guard.latest_outcome = Some(Ok(outcome.clone()));
                 }
+                Err(PdfCoreError::ExternalModification) => {
+                    guard.latest_outcome = Some(Err(StoredSaveError::ExternalModification));
+                }
                 Err(err) => {
-                    guard.latest_outcome = Some(Err(err.to_string()));
+                    guard.latest_outcome = Some(Err(StoredSaveError::Other(err.to_string())));
                 }
             }
 
             if let Some(mut next_pending) = guard.pending.take() {
-                // Only write `next_pending` if it is at least as recent as what we just wrote
-                let should_run = guard
-                    .latest_written_rev
-                    .map(|written| next_pending.session.current_revision() >= written)
-                    .unwrap_or(true);
-                if should_run {
+                if next_pending.request_seq >= guard.latest_completed_seq {
+                    // B2: If `next_pending` captured the same pre-save baseline `F0` that `cur_job` just updated to `F1`
+                    // (or `None`), chain its baseline forward to `Some(F1)` cleanly!
                     if let Ok(outcome) = &res {
-                        if next_pending.expected_baseline.is_none() {
+                        if next_pending.expected_baseline.is_none()
+                            || next_pending.expected_baseline == consumed_base
+                        {
                             next_pending.expected_baseline = Some(outcome.new_fingerprint);
                         }
                     }
@@ -477,5 +551,260 @@ mod tests {
         assert_eq!(fs::read(&dest_pdf).unwrap(), final_disk_bytes);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_save_after_undo_and_double_ctrl_s_with_same_baseline() {
+        let pdf_bytes = build_colored_card_pdf();
+        let (mut sess, _, _) =
+            open_pdf_session(DocumentId(88), pdf_bytes.clone(), None, LayoutGranularity::Paragraph)
+                .unwrap();
+        let blk_id = sess.blocks_on_page(0)[0].id;
+        let geom = sess.block(blk_id).unwrap().geometry;
+        let make_txt = |s: &str| BlockContent::Text {
+            spans: vec![RichSpan {
+                text: s.to_string(),
+                font_family: "SimSun".to_string(),
+                font_size_pt: 12.0,
+                color: ColorRgba::BLACK,
+                bold: false,
+                italic: false,
+            }],
+            line_height_factor: 1.35,
+            alignment: TextAlignment::Left,
+            auto_shrink: false,
+        };
+
+        sess.commit_block_edit(blk_id, make_txt("版本一保留"), geom, None);
+        sess.commit_block_edit(blk_id, make_txt("版本二过渡"), geom, None);
+        sess.commit_block_edit(blk_id, make_txt("版本三将被撤销"), geom, None);
+
+        let tmp_dir = std::env::temp_dir().join(format!("pdf_rust_b1b2_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let dest_pdf = tmp_dir.join("undo_save.pdf");
+        fs::write(&dest_pdf, &pdf_bytes).unwrap();
+        let f0 = FileFingerprint::from_path(&dest_pdf);
+
+        let coord = Arc::new(SaveCoordinator::new());
+        let out_rev3 = coord
+            .save_session_to_path(sess.clone(), &dest_pdf, f0)
+            .unwrap();
+        assert_eq!(out_rev3.saved_revision, RevisionId(3));
+
+        // B1: Undo twice back to RevisionId(1) and save! Disk MUST contain RevisionId(1)!
+        sess.undo();
+        sess.undo();
+        assert_eq!(sess.current_revision(), RevisionId(1));
+        let out_rev1 = coord
+            .save_session_to_path(sess.clone(), &dest_pdf, Some(out_rev3.new_fingerprint))
+            .unwrap();
+        assert_eq!(out_rev1.saved_revision, RevisionId(1));
+
+        let disk_after_undo = fs::read(&dest_pdf).unwrap();
+        let doc_undo = Document::load_mem(&disk_after_undo).unwrap();
+        let txt_undo: String = interpret_page(&doc_undo, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.unicode)
+            .collect();
+        assert!(
+            txt_undo.contains("版本一保留") && !txt_undo.contains("版本三将被撤销"),
+            "Save after Undo left stale revision 3 on disk! Extracted: {txt_undo}"
+        );
+
+        // B2: Two ordinary Ctrl+S requests queued with the SAME baseline `Some(f_cur)`!
+        let f_cur = Some(out_rev1.new_fingerprint);
+        sess.commit_block_edit(blk_id, make_txt("并发第一次保存"), geom, None);
+        let snap_a = sess.clone();
+        sess.commit_block_edit(blk_id, make_txt("并发第二次最新保存"), geom, None);
+        let snap_b = sess.clone();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let c_a = coord.clone();
+        let b_a = barrier.clone();
+        let p_a = dest_pdf.clone();
+        let t_a = thread::spawn(move || {
+            b_a.wait();
+            c_a.save_session_to_path(snap_a, &p_a, f_cur)
+        });
+
+        let c_b = coord.clone();
+        let b_b = barrier.clone();
+        let p_b = dest_pdf.clone();
+        let t_b = thread::spawn(move || {
+            b_b.wait();
+            thread::sleep(std::time::Duration::from_millis(2));
+            c_b.save_session_to_path(snap_b, &p_b, f_cur)
+        });
+
+        let ra = t_a.join().unwrap();
+        let rb = t_b.join().unwrap();
+        assert!(ra.is_ok(), "First Ctrl+S failed: {:?}", ra.err());
+        assert!(
+            rb.is_ok(),
+            "Second Ctrl+S with shared baseline failed with false ExternalModification: {:?}",
+            rb.err()
+        );
+
+        let disk_b2 = fs::read(&dest_pdf).unwrap();
+        let doc_b2 = Document::load_mem(&disk_b2).unwrap();
+        let txt_b2: String = interpret_page(&doc_b2, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.unicode)
+            .collect();
+        assert!(txt_b2.contains("并发第二次最新保存"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_hybrid_native_and_scan_patch_preserves_top_left_edit_and_strips_hidden_ocr() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        // Build hybrid PDF: native heading at top-left (y_page ~ 80) + bottom-right scan image with dark ink + hidden Tr=3 OCR
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let f1 = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let mut img_rgb = vec![245u8; 200 * 100 * 3];
+        // Paint black ink block inside bottom-right scan image (pixels x=40..140, y=30..60)
+        for y in 30..60 {
+            for x in 40..140 {
+                let i = (y * 200 + x) * 3;
+                img_rgb[i] = 20;
+                img_rgb[i + 1] = 20;
+                img_rgb[i + 2] = 20;
+            }
+        }
+        let im_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 200, "Height" => 100,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            img_rgb,
+        ));
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f1 },
+            "XObject" => dictionary! { "ImBot" => im_id },
+        });
+        // Image placed at PDF user rect x=300..500, y=142..242 (which is PagePoint y=600..700!)
+        let ops = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 16.into()]),
+                Operation::new("Td", vec![60.into(), 750.into()]),
+                Operation::new("Tj", vec![Object::string_literal("OldTopHeading")]),
+                Operation::new("ET", vec![]),
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![200.into(), 0.into(), 0.into(), 100.into(), 300.into(), 142.into()],
+                ),
+                Operation::new("Do", vec![Object::Name(b"ImBot".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new("BT", vec![]),
+                Operation::new("Tr", vec![3.into()]),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                Operation::new("Td", vec![340.into(), 190.into()]),
+                Operation::new("Tj", vec![Object::string_literal("StaleHiddenOcrLayer")]),
+                Operation::new("ET", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let cid = doc.add_object(Stream::new(dictionary! {}, ops));
+        let pid = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => cid,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![pid.into()], "Count" => 1 },
+            ),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        let mut raw_pdf = Vec::new();
+        doc.save_to(&mut raw_pdf).unwrap();
+
+        let (mut sess, _, _) =
+            open_pdf_session(DocumentId(99), raw_pdf, None, LayoutGranularity::Paragraph).unwrap();
+        let blocks: Vec<_> = sess.blocks_on_page(0).into_iter().cloned().collect();
+        let top_blk = blocks
+            .iter()
+            .find(|b| b.current.plain_text().contains("OldTopHeading"))
+            .unwrap();
+        let scan_blk = blocks
+            .iter()
+            .find(|b| b.current.plain_text().contains("StaleHiddenOcrLayer"))
+            .unwrap();
+
+        // 1. Replace top native heading with MUCH LONGER text (changes glyph count before hidden OCR!)
+        sess.commit_block_edit(
+            top_blk.id,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "BrandNewExpandedTopHeadingWithExtraCharacters12345".to_string(),
+                    font_family: "Arial".to_string(),
+                    font_size_pt: 16.0,
+                    color: ColorRgba::rgb(200, 10, 10),
+                    bold: true,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            top_blk.geometry,
+            None,
+        );
+        // 2. Erase bottom-right scan region (`Deleted`)
+        let erase_rect = RectPt::new(335.0, 625.0, 445.0, 665.0);
+        sess.commit_block_edit(
+            scan_blk.id,
+            BlockContent::Deleted,
+            ParagraphGeometry::from_page_rect(erase_rect),
+            None,
+        );
+
+        let materialized =
+            materialize_revision(&sess, sess.current_revision(), &mut catalog, None).unwrap();
+        let reopened = Document::load_mem(&materialized).unwrap();
+        let after_ip = interpret_page(&reopened, 0).unwrap();
+        let all_txt: String = after_ip.glyphs.iter().map(|g| g.unicode.as_str()).collect();
+
+        // B4 check: Stale hidden OCR must be completely stripped AND new native heading intact!
+        assert!(
+            !all_txt.contains("StaleHiddenOcrLayer"),
+            "B4 failure: stale hidden OCR survived after native glyph count changed: {all_txt}"
+        );
+        assert!(
+            all_txt.contains("BrandNewExpandedTopHeadingWithExtraCharacters12345"),
+            "B4 failure: native replacement glyphs corrupted by scan OCR suppression: {all_txt}"
+        );
+
+        // B5 check: Render page via hayro at 72 DPI and verify red pixels exist at top heading (x=60..280, y=70..100)!
+        let rendered = PageRenderer::render_full_page_pdf_bytes(&materialized, 0, 72.0).unwrap();
+        let mut saw_red_heading = false;
+        for y in 70..102 {
+            for x in 60..280 {
+                let idx = ((y * rendered.width + x) * 4) as usize;
+                if rendered.pixels[idx] > 150 && rendered.pixels[idx + 1] < 80 {
+                    saw_red_heading = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_red_heading,
+            "B5 failure: bottom-right scan patch extended to (0,0) and covered top-left native edit!"
+        );
     }
 }

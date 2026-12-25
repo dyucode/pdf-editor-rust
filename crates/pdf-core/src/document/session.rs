@@ -116,10 +116,40 @@ impl DocumentSession {
         out
     }
 
-    /// Injects asynchronously detected OCR blocks for `page_index` without adding an Undo step.
-    pub fn populate_detected_scan_blocks(&mut self, page_index: u32, ocr_blocks: Vec<EditableBlock>) {
+    /// Injects asynchronously detected OCR blocks for `page_index` without adding an Undo step,
+    /// preserving any dirty block, currently edited `protected_block`, or existing hidden-OCR-paired block (fixes M6).
+    pub fn populate_detected_scan_blocks(
+        &mut self,
+        page_index: u32,
+        ocr_blocks: Vec<EditableBlock>,
+        protected_block: Option<BlockId>,
+    ) {
+        let existing_preserved_rects: Vec<crate::geometry::RectPt> = self
+            .history
+            .current()
+            .blocks
+            .values()
+            .filter(|b| {
+                b.source.page_index() == page_index
+                    && (b.dirty
+                        || Some(b.id) == protected_block
+                        || matches!(
+                            &b.source,
+                            SourceAnchor::ScanRegion {
+                                hidden_ocr_glyph_ids,
+                                ..
+                            } if !hidden_ocr_glyph_ids.is_empty()
+                        ))
+            })
+            .map(|b| b.geometry.page_bounds())
+            .collect();
+
         let mut assigned = Vec::with_capacity(ocr_blocks.len());
         for mut blk in ocr_blocks {
+            let r = blk.geometry.page_bounds();
+            if existing_preserved_rects.iter().any(|er| er.intersects(&r)) {
+                continue;
+            }
             blk.id = BlockId(self.next_block_num);
             self.next_block_num += 1;
             blk.z_order = self.next_z_order;
@@ -128,11 +158,19 @@ impl DocumentSession {
             assigned.push(blk);
         }
         for snap in self.history.snapshots_mut() {
-            // Avoid duplicating unedited OCR detections if called twice for the same page
             snap.blocks.retain(|_, existing| {
-                !(existing.source.page_index() == page_index
+                let is_replaceable_pure_ocr = existing.source.page_index() == page_index
                     && existing.engine == BlockEngineKind::ScannedImage
-                    && !existing.dirty)
+                    && !existing.dirty
+                    && Some(existing.id) != protected_block
+                    && !matches!(
+                        &existing.source,
+                        SourceAnchor::ScanRegion {
+                            hidden_ocr_glyph_ids,
+                            ..
+                        } if !hidden_ocr_glyph_ids.is_empty()
+                    );
+                !is_replaceable_pure_ocr
             });
             for blk in &assigned {
                 snap.blocks.insert(blk.id, blk.clone());
@@ -185,6 +223,30 @@ impl DocumentSession {
     pub fn delete_block(&mut self, id: BlockId) -> Option<RevisionId> {
         let geom = self.block(id)?.geometry;
         self.commit_block_edit(id, BlockContent::Deleted, geom, None)
+    }
+
+    /// Commits a manual marquee `ScanRegion` block (either OCR text replacement or erase-only `Deleted`)
+    /// while preserving `SourceAnchor::ScanRegion { original_bounds, hidden_ocr_glyph_ids, .. }` so Telea
+    /// background repair erases the underlying scanned pixels (fixes B3).
+    pub fn insert_scan_region_block(&mut self, mut block: EditableBlock) -> (BlockId, RevisionId) {
+        let id = BlockId(self.next_block_num);
+        self.next_block_num += 1;
+        let z = self.next_z_order;
+        self.next_z_order += 1;
+        block.id = id;
+        block.z_order = z;
+        block.dirty = true;
+        block.version = 1;
+
+        let mut next_blocks = self.history.current().blocks.clone();
+        next_blocks.insert(id, block);
+        let rev = RevisionId(self.next_revision_num);
+        self.next_revision_num += 1;
+        self.history.push(RevisionSnapshot {
+            revision: rev,
+            blocks: next_blocks,
+        });
+        (id, rev)
     }
 
     pub fn insert_new_block(

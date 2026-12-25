@@ -20,6 +20,8 @@ pub struct PositionedGlyph {
     pub unicode_cluster: String,
     pub x_pt: f64,
     pub baseline_y_pt: f64,
+    pub x_offset_pt: f64,
+    pub y_offset_pt: f64,
     pub advance_pt: f64,
     pub font_size_pt: f64,
     pub color: ColorRgba,

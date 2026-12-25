@@ -27,24 +27,26 @@ impl FloatingToolbarAnchor {
         viewport_rect: egui::Rect,
         toolbar_size: egui::Vec2,
     ) -> Self {
+        let max_allowed_w = (viewport_rect.width() - 16.0).max(120.0);
+        let eff_size = egui::vec2(toolbar_size.x.min(max_allowed_w), toolbar_size.y);
         let min_x = viewport_rect.min.x + 8.0;
-        let max_x = (viewport_rect.max.x - 8.0 - toolbar_size.x).max(min_x);
-        let x = (frame_rect.center().x - toolbar_size.x * 0.5).clamp(min_x, max_x);
+        let max_x = (viewport_rect.max.x - 8.0 - eff_size.x).max(min_x);
+        let x = (frame_rect.center().x - eff_size.x * 0.5).clamp(min_x, max_x);
 
-        let above_y = frame_rect.min.y - TOOLBAR_GAP_PT - toolbar_size.y;
+        let above_y = frame_rect.min.y - TOOLBAR_GAP_PT - eff_size.y;
         if above_y >= viewport_rect.min.y + 6.0 {
             return Self {
                 slot: ToolbarSlot::AboveFrame,
-                rect: egui::Rect::from_min_size(egui::pos2(x, above_y), toolbar_size),
+                rect: egui::Rect::from_min_size(egui::pos2(x, above_y), eff_size),
                 locked: false,
             };
         }
 
         let below_y = frame_rect.max.y + TOOLBAR_GAP_PT;
-        if below_y + toolbar_size.y <= viewport_rect.max.y - 6.0 {
+        if below_y + eff_size.y <= viewport_rect.max.y - 6.0 {
             return Self {
                 slot: ToolbarSlot::BelowFrame,
-                rect: egui::Rect::from_min_size(egui::pos2(x, below_y), toolbar_size),
+                rect: egui::Rect::from_min_size(egui::pos2(x, below_y), eff_size),
                 locked: false,
             };
         }
@@ -52,7 +54,7 @@ impl FloatingToolbarAnchor {
         let docked_y = viewport_rect.min.y + 8.0;
         Self {
             slot: ToolbarSlot::DockedTop,
-            rect: egui::Rect::from_min_size(egui::pos2(x, docked_y), toolbar_size),
+            rect: egui::Rect::from_min_size(egui::pos2(x, docked_y), eff_size),
             locked: false,
         }
     }
@@ -237,7 +239,12 @@ pub fn render_floating_toolbar(
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.set_max_width((anchor.rect.width() - 20.0).max(120.0));
+                egui::ScrollArea::horizontal()
+                    .id_salt("floating_tb_horiz_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
                     if props.engine == BlockEngineKind::ScannedImage {
@@ -421,7 +428,8 @@ pub fn render_floating_toolbar(
                         interacting = true;
                         actions.push(ToolbarAction::CommitBlock);
                     }
-                });
+                        });
+                    });
 
                 if let Some(conf) = props.ocr_confidence {
                     if conf < 0.82 {

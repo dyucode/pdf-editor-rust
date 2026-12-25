@@ -10,4 +10,4 @@ pub use font_match::{FontCatalog, FontFaceEntry, FontFaceKey, FontMatchQuality, 
 pub use paragraph::{
     LineLayout, OverflowInfo, ParagraphLayout, ParagraphLayoutMode, PositionedGlyph, TextCluster,
 };
-pub use shaping::{fit_paragraph_font_scale, shape_paragraph};
+pub use shaping::{fit_paragraph_font_scale, resolve_paragraph_layout, shape_paragraph};

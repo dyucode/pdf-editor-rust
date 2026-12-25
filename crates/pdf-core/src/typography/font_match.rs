@@ -432,6 +432,36 @@ impl FontCatalog {
         self.faces.get(key)
     }
 
+    /// Finds an embeddable catalog face with a verified non-zero glyph ID for `ch`.
+    pub fn resolve_verified_glyph(
+        &self,
+        preferred_family: &str,
+        ch: char,
+    ) -> Option<(FontFaceKey, u16, bool, bool)> {
+        let pref_lower = preferred_family.to_ascii_lowercase();
+        let mut fallback_hit = None;
+        for key in &self.ordered_keys {
+            let entry = &self.faces[key];
+            if !entry.embedding_allowed {
+                continue;
+            }
+            if let Ok(parsed) = ttf_parser::Face::parse(&entry.raw_bytes, entry.face_index) {
+                if let Some(gid) = parsed.glyph_index(ch) {
+                    if gid.0 != 0 {
+                        let hit = (*key, gid.0, entry.bold, entry.italic);
+                        if entry.family_name.to_ascii_lowercase().contains(&pref_lower) {
+                            return Some(hit);
+                        }
+                        if fallback_hit.is_none() {
+                            fallback_hit = Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        fallback_hit
+    }
+
     pub fn list_unique_families(&self) -> Vec<(String, String, bool)> {
         let mut seen = Vec::new();
         for key in &self.ordered_keys {

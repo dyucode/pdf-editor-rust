@@ -11,7 +11,7 @@ use crate::geometry::{PageViewportTransform, ScreenPoint};
 use crate::rendering::PageRenderer;
 use crate::scan::{composite_scan_edits_onto_page, EffectiveScanResolution};
 use crate::typography::{
-    embed_shaped_paragraph, fit_paragraph_font_scale, shape_paragraph, FontCatalog, ParagraphLayout,
+    embed_shaped_paragraph, resolve_paragraph_layout, FontCatalog, ParagraphLayout,
 };
 use crate::{PdfCoreError, Result};
 
@@ -63,73 +63,86 @@ pub fn materialize_revision(
             .into_iter()
             .partition(|b| b.engine == BlockEngineKind::NativeVector);
 
-        // 1. Materialize NativeVector edits in original drawing order
-        if !vector_blocks.is_empty() {
-            let mut replacements = Vec::with_capacity(vector_blocks.len());
-            for blk in &vector_blocks {
-                let suppressed_glyph_uids = match &blk.source {
-                    SourceAnchor::NativeGlyphs { glyph_ids, .. } => glyph_ids.clone(),
-                    SourceAnchor::ScanRegion {
-                        hidden_ocr_glyph_ids,
-                        ..
-                    } => hidden_ocr_glyph_ids.clone(),
-                    SourceAnchor::Inserted { .. } => Vec::new(),
-                };
+        // 1. Unified single-pass stream surgery: resolve ALL NativeVector edits AND ALL hidden Tr=3 OCR
+        // glyph suppressions from dirty ScanRegion blocks against ONE immutable interpretation (fixes B4 & M3)!
+        let mut unified_replacements: Vec<StreamReplacement> = Vec::new();
+        for blk in &vector_blocks {
+            let suppressed_glyph_uids = match &blk.source {
+                SourceAnchor::NativeGlyphs { glyph_ids, .. } => glyph_ids.clone(),
+                SourceAnchor::ScanRegion {
+                    hidden_ocr_glyph_ids,
+                    ..
+                } => hidden_ocr_glyph_ids.clone(),
+                SourceAnchor::Inserted { .. } => Vec::new(),
+            };
 
-                let replacement_ops_user_space = match &blk.current {
-                    BlockContent::Deleted => Vec::new(),
-                    BlockContent::Text {
+            let (replacement_ops_user_space, font_resources) = match &blk.current {
+                BlockContent::Deleted => (Vec::new(), Vec::new()),
+                BlockContent::Text {
+                    spans,
+                    line_height_factor,
+                    alignment,
+                    auto_shrink,
+                } => {
+                    let layout = resolve_paragraph_layout(
+                        catalog,
                         spans,
-                        line_height_factor,
-                        alignment,
-                        auto_shrink,
-                    } => {
-                        let layout = if *auto_shrink {
-                            fit_paragraph_font_scale(
-                                catalog,
-                                spans,
-                                blk.geometry.local_bounds,
-                                *line_height_factor,
-                                *alignment,
-                                0.65,
-                            )
-                            .1
-                        } else {
-                            shape_paragraph(
-                                catalog,
-                                spans,
-                                blk.geometry.local_bounds,
-                                *line_height_factor,
-                                *alignment,
-                            )
-                        };
-                        embed_shaped_paragraph(
-                            &mut doc,
-                            page_id,
-                            catalog,
-                            &layout,
-                            &blk.geometry,
-                            &viewport,
-                        )?
-                        .operations_user_space
-                    }
-                };
+                        blk.geometry.local_bounds,
+                        *line_height_factor,
+                        *alignment,
+                        *auto_shrink,
+                    );
+                    let embedded = embed_shaped_paragraph(
+                        &mut doc,
+                        page_id,
+                        catalog,
+                        &layout,
+                        &blk.geometry,
+                        &viewport,
+                    )?;
+                    (embedded.operations_user_space, embedded.font_resources)
+                }
+            };
 
-                replacements.push(StreamReplacement {
-                    suppressed_glyph_uids,
-                    replacement_ops_user_space,
-                });
-            }
-            rewrite_page_streams(&mut doc, page_idx, &replacements)?;
+            unified_replacements.push(StreamReplacement {
+                suppressed_glyph_uids,
+                replacement_ops_user_space,
+                font_resources,
+            });
         }
 
-        // 2. Materialize ScannedImage / ManualRegionOnly edits from immutable source raster
+        let mut all_hidden_scan_uids: Vec<u64> = Vec::new();
+        for sblk in &scan_blocks {
+            if let SourceAnchor::ScanRegion {
+                hidden_ocr_glyph_ids,
+                ..
+            } = &sblk.source
+            {
+                all_hidden_scan_uids.extend_from_slice(hidden_ocr_glyph_ids);
+            } else if let SourceAnchor::NativeGlyphs { glyph_ids, .. } = &sblk.source {
+                all_hidden_scan_uids.extend_from_slice(glyph_ids);
+            }
+        }
+        if !all_hidden_scan_uids.is_empty() {
+            unified_replacements.push(StreamReplacement {
+                suppressed_glyph_uids: all_hidden_scan_uids,
+                replacement_ops_user_space: Vec::new(),
+                font_resources: Vec::new(),
+            });
+        }
+
+        if !unified_replacements.is_empty() {
+            rewrite_page_streams(&mut doc, page_idx, &unified_replacements)?;
+        }
+
+        // 2. Materialize ScannedImage / ManualRegionOnly edits from clean raster
         if !scan_blocks.is_empty() {
-            // Inspect page images to choose source-aware DPI (defaulting to 216 DPI if hybrid/vector)
             let interp = crate::content::interpret_page(&doc, page_idx)?;
-            let target_dpi = if let Some(biggest_img) = interp.images.iter().max_by_key(|im| {
-                (im.pixel_width as u64) * (im.pixel_height as u64)
-            }) {
+            let target_dpi = if let Some(biggest_img) = interp
+                .images
+                .iter()
+                .max_by_key(|im| (im.pixel_width as u64) * (im.pixel_height as u64))
+            {
                 EffectiveScanResolution::from_image_and_page(
                     biggest_img.pixel_width,
                     biggest_img.pixel_height,
@@ -142,8 +155,21 @@ pub fn materialize_revision(
                 216.0
             };
 
+            // If vector edits happened on the same hybrid page, rasterize after vector surgery so
+            // overlapping scan repair borders reflect updated vector graphics rather than stale text;
+            // otherwise rasterize directly from immutable `session.source_bytes`!
+            let source_for_scan = if vector_blocks.is_empty() {
+                session.source_bytes.to_vec()
+            } else {
+                let mut tmp = Vec::with_capacity(session.source_bytes.len() + 16_384);
+                doc.save_to(&mut tmp).map_err(|e| {
+                    PdfCoreError::Parse(format!("Serialize intermediate hybrid PDF failed: {e}"))
+                })?;
+                tmp
+            };
+
             let base_rgba =
-                PageRenderer::render_full_page_pdf_bytes(&session.source_bytes, page_idx, target_dpi)?;
+                PageRenderer::render_full_page_pdf_bytes(&source_for_scan, page_idx, target_dpi)?;
             let base_rgb = base_rgba.to_rgb_image();
 
             let mut shaped_layouts: Vec<Option<ParagraphLayout>> =
@@ -156,25 +182,14 @@ pub fn materialize_revision(
                         line_height_factor,
                         alignment,
                         auto_shrink,
-                    } => Some(if *auto_shrink {
-                        fit_paragraph_font_scale(
-                            catalog,
-                            spans,
-                            blk.geometry.local_bounds,
-                            *line_height_factor,
-                            *alignment,
-                            0.65,
-                        )
-                        .1
-                    } else {
-                        shape_paragraph(
-                            catalog,
-                            spans,
-                            blk.geometry.local_bounds,
-                            *line_height_factor,
-                            *alignment,
-                        )
-                    }),
+                    } => Some(resolve_paragraph_layout(
+                        catalog,
+                        spans,
+                        blk.geometry.local_bounds,
+                        *line_height_factor,
+                        *alignment,
+                        *auto_shrink,
+                    )),
                 };
                 shaped_layouts.push(lay);
             }

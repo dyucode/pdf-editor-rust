@@ -80,6 +80,7 @@ pub struct ScheduledJob {
 pub enum WorkerResultPayload {
     Bitmap(RgbaBitmap),
     OcrBlocks(Vec<EditableBlock>),
+    OcrUnavailable(String),
     RegionBlock {
         block: EditableBlock,
         erase_only: bool,
@@ -168,42 +169,68 @@ impl PriorityScheduler {
         }
     }
 
-    pub fn enqueue(&self, job: ScheduledJob) {
+    /// Enqueues `job` and returns any evicted/superseded `JobKey`s so the caller can clear `requested_*` tracking sets (fixes M11).
+    pub fn enqueue(&self, job: ScheduledJob) -> Vec<JobKey> {
         let lane_idx = job.priority as usize;
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap();
         let lane = &mut guard.lanes[lane_idx];
+        let mut evicted = Vec::new();
 
         // Coalesce identical job keys or superseded clean-surface / full-page renders
-        lane.retain(|existing| {
-            !(existing.key.doc_id == job.key.doc_id
-                && existing.key.page_index == job.key.page_index
-                && existing.key.kind == job.key.kind)
-        });
+        let mut i = 0;
+        while i < lane.len() {
+            let same_slot = lane[i].key.doc_id == job.key.doc_id
+                && lane[i].key.page_index == job.key.page_index
+                && lane[i].key.kind == job.key.kind;
+            if same_slot {
+                let removed = lane.remove(i).unwrap();
+                if removed.key != job.key {
+                    evicted.push(removed.key);
+                }
+            } else {
+                i += 1;
+            }
+        }
 
         while lane.len() >= QUEUE_CAPS[lane_idx] {
-            lane.pop_front();
+            if let Some(old) = lane.pop_front() {
+                evicted.push(old.key);
+            }
         }
         lane.push_back(job);
         cv.notify_all();
+        evicted
     }
 
-    pub fn prune_stale(&self, active: ActiveViewIdentity) {
+    pub fn prune_stale(&self, active: ActiveViewIdentity) -> Vec<JobKey> {
         let (lock, _) = &*self.shared;
         let mut guard = lock.lock().unwrap();
+        let mut pruned = Vec::new();
         for lane in &mut guard.lanes {
-            lane.retain(|j| is_job_result_fresh(&j.key, &active));
+            let mut i = 0;
+            while i < lane.len() {
+                if !is_job_result_fresh(&lane[i].key, &active) {
+                    pruned.push(lane.remove(i).unwrap().key);
+                } else {
+                    i += 1;
+                }
+            }
         }
+        pruned
     }
 
-    pub fn drain_fresh_results(&self, active: ActiveViewIdentity) -> Vec<CompletedJob> {
+    pub fn drain_results(&self, active: ActiveViewIdentity) -> (Vec<CompletedJob>, Vec<JobKey>) {
         let mut fresh = Vec::new();
+        let mut stale_keys = Vec::new();
         while let Ok(done) = self.rx.try_recv() {
             if is_job_result_fresh(&done.key, &active) {
                 fresh.push(done);
+            } else {
+                stale_keys.push(done.key);
             }
         }
-        fresh
+        (fresh, stale_keys)
     }
 }
 
@@ -245,6 +272,7 @@ fn worker_loop(
 ) {
     let mut catalog = FontCatalog::load_essential_system_fonts(extra_fonts_dir.as_deref());
     let mut ocr_engine: Option<TractPaddleOcr> = None;
+    let mut ocr_error: Option<String> = None;
     let mut ocr_attempted = false;
 
     loop {
@@ -266,6 +294,7 @@ fn worker_loop(
             &job,
             &mut catalog,
             &mut ocr_engine,
+            &mut ocr_error,
             &mut ocr_attempted,
             models_dir.as_deref(),
         );
@@ -316,6 +345,7 @@ fn execute_job(
     job: &ScheduledJob,
     catalog: &mut FontCatalog,
     ocr_engine: &mut Option<TractPaddleOcr>,
+    ocr_error: &mut Option<String>,
     ocr_attempted: &mut bool,
     models_dir: Option<&std::path::Path>,
 ) -> WorkerResultPayload {
@@ -382,9 +412,12 @@ fn execute_job(
             }
         }
         WorkerRequest::PageOcr { session } => {
-            ensure_ocr_loaded(ocr_engine, ocr_attempted, models_dir);
+            ensure_ocr_loaded(ocr_engine, ocr_error, ocr_attempted, models_dir);
             let Some(ocr) = ocr_engine.as_ref() else {
-                return WorkerResultPayload::OcrBlocks(Vec::new());
+                let reason = ocr_error
+                    .clone()
+                    .unwrap_or_else(|| "未找到 assets/models 离线 PP-OCRv4 模型".to_string());
+                return WorkerResultPayload::OcrUnavailable(reason);
             };
             let Ok(bmp) =
                 PageRenderer::render_full_page_pdf_bytes(&session.source_bytes, key.page_index, 180.0)
@@ -492,7 +525,7 @@ fn execute_job(
             region_page_rect,
             erase_only,
         } => {
-            ensure_ocr_loaded(ocr_engine, ocr_attempted, models_dir);
+            ensure_ocr_loaded(ocr_engine, ocr_error, ocr_attempted, models_dir);
             let Ok(bmp) = PageRenderer::render_full_page_pdf_bytes(
                 &session.source_bytes,
                 key.page_index,
@@ -504,6 +537,22 @@ fn execute_job(
             let (pw_pt, ph_pt) = page_dimensions_from_bytes(&session.source_bytes, key.page_index);
             let sx = rgb.width() as f64 / pw_pt.max(1.0);
             let sy = rgb.height() as f64 / ph_pt.max(1.0);
+
+            // B3: Pair any hidden Tr=3 OCR glyphs intersecting this manual marquee selection!
+            let paired_hidden: Vec<u64> = Document::load_mem(&session.source_bytes)
+                .ok()
+                .and_then(|doc| interpret_page(&doc, key.page_index).ok())
+                .map(|ip| {
+                    ip.glyphs
+                        .into_iter()
+                        .filter(|g| {
+                            g.is_invisible_ocr()
+                                && g.page_quad.bounding_rect().intersects(region_page_rect)
+                        })
+                        .map(|g| g.glyph_uid)
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let ix0 = ((region_page_rect.x0 * sx).floor().max(0.0) as u32).min(rgb.width() - 1);
             let iy0 = ((region_page_rect.y0 * sy).floor().max(0.0) as u32).min(rgb.height() - 1);
@@ -563,7 +612,7 @@ fn execute_job(
                 source: SourceAnchor::ScanRegion {
                     page_index: key.page_index,
                     original_bounds: *region_page_rect,
-                    hidden_ocr_glyph_ids: Vec::new(),
+                    hidden_ocr_glyph_ids: paired_hidden,
                     ocr_confidence: conf,
                 },
                 original_content: content.clone(),
@@ -585,6 +634,7 @@ fn execute_job(
 
 fn ensure_ocr_loaded(
     ocr_engine: &mut Option<TractPaddleOcr>,
+    ocr_error: &mut Option<String>,
     ocr_attempted: &mut bool,
     models_dir: Option<&std::path::Path>,
 ) {
@@ -592,9 +642,13 @@ fn ensure_ocr_loaded(
         return;
     }
     *ocr_attempted = true;
-    if let Some(dir) = models_dir {
-        if let Ok(engine) = TractPaddleOcr::from_model_dir(dir) {
-            *ocr_engine = Some(engine);
+    match models_dir {
+        Some(dir) => match TractPaddleOcr::from_model_dir(dir) {
+            Ok(engine) => *ocr_engine = Some(engine),
+            Err(e) => *ocr_error = Some(e.to_string()),
+        },
+        None => {
+            *ocr_error = Some("未检测到 assets/models 目录".to_string());
         }
     }
 }

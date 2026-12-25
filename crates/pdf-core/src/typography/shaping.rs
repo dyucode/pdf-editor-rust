@@ -127,6 +127,8 @@ pub fn shape_paragraph(
         orig_gid: u16,
         global_range: std::ops::Range<usize>,
         text: String,
+        x_offset_pt: f64,
+        y_offset_pt: f64,
         advance_pt: f64,
         font_size_pt: f64,
         color: ColorRgba,
@@ -155,23 +157,44 @@ pub fn shape_paragraph(
             continue;
         }
         let (line_global_start, line_global_end, _) = line_byte_starts[li];
+        let mut last_emitted_cluster: Option<std::ops::Range<usize>> = None;
+
         for g in run.glyphs.iter() {
             let g_start = (line_global_start + g.start).min(line_global_end);
             let g_end = (line_global_start + g.end).min(line_global_end).max(g_start);
-            let cluster_str = plain_text[g_start..g_end].to_string();
+            let raw_cluster_str = &plain_text[g_start..g_end];
+            // M5: Emit logical Unicode string only on the first glyph of a multi-glyph cluster!
+            let cluster_str = if last_emitted_cluster.as_ref() == Some(&(g_start..g_end)) {
+                String::new()
+            } else {
+                last_emitted_cluster = Some(g_start..g_end);
+                raw_cluster_str.to_string()
+            };
             let span_idx = g.metadata.min(spans.len() - 1);
             let sp = &spans[span_idx];
 
-            let (face_key, face_has_bold, face_has_italic) = catalog
+            // M4: Ensure every shaped glyph maps to a verified registered face & non-zero glyph ID!
+            let (face_key, verified_gid, face_has_bold, face_has_italic) = match catalog
                 .face_by_fontdb(g.font_id)
-                .map(|fe| (fe.key, fe.bold, fe.italic))
-                .unwrap_or((fallback_key, false, false));
+                .filter(|_| g.glyph_id != 0)
+            {
+                Some(fe) => (fe.key, g.glyph_id, fe.bold, fe.italic),
+                None => {
+                    let probe_ch = raw_cluster_str.chars().next().unwrap_or(' ');
+                    catalog
+                        .resolve_verified_glyph(&sp.font_family, probe_ch)
+                        .or_else(|| catalog.resolve_verified_glyph("", ' '))
+                        .unwrap_or((fallback_key, 1, false, false))
+                }
+            };
 
             raw_runs_by_line[li].push(ShapedAtom {
                 face_key,
-                orig_gid: g.glyph_id,
+                orig_gid: verified_gid,
                 global_range: g_start..g_end,
                 text: cluster_str,
+                x_offset_pt: (g.x_offset * g.font_size) as f64,
+                y_offset_pt: (g.y_offset * g.font_size) as f64,
                 advance_pt: g.w as f64,
                 font_size_pt: sp.font_size_pt,
                 color: sp.color,
@@ -366,6 +389,8 @@ pub fn shape_paragraph(
                 unicode_cluster: atom.text.clone(),
                 x_pt: x,
                 baseline_y_pt: baseline_y,
+                x_offset_pt: atom.x_offset_pt,
+                y_offset_pt: atom.y_offset_pt,
                 advance_pt: adv,
                 font_size_pt: atom.font_size_pt,
                 color: atom.color,
@@ -490,4 +515,29 @@ pub fn fit_paragraph_font_scale(
     }
 
     ((best_scale * 1000.0).round() / 1000.0, best_layout)
+}
+
+/// Single shared layout resolver used identically by interactive `ParagraphEditingSession`,
+/// PDF vector writeback, and scanned raster compositing (fixes M10).
+pub fn resolve_paragraph_layout(
+    catalog: &mut FontCatalog,
+    spans: &[RichSpan],
+    local_bounds: RectPt,
+    line_height_factor: f64,
+    alignment: TextAlignment,
+    auto_shrink: bool,
+) -> ParagraphLayout {
+    if auto_shrink {
+        fit_paragraph_font_scale(
+            catalog,
+            spans,
+            local_bounds,
+            line_height_factor,
+            alignment,
+            0.65,
+        )
+        .1
+    } else {
+        shape_paragraph(catalog, spans, local_bounds, line_height_factor, alignment)
+    }
 }

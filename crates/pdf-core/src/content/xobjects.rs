@@ -87,6 +87,7 @@ pub fn get_page_content_stream_ids(doc: &Document, page_id: ObjectId) -> Vec<Obj
 pub struct PdfFontInfo {
     pub postscript_name: String,
     pub is_two_byte_cid: bool,
+    pub has_authoritative_widths: bool,
     pub to_unicode: HashMap<u32, String>,
     pub widths: HashMap<u32, f64>,
     pub default_width: f64,
@@ -99,6 +100,7 @@ impl Default for PdfFontInfo {
         Self {
             postscript_name: "Helvetica".to_string(),
             is_two_byte_cid: false,
+            has_authoritative_widths: true,
             to_unicode: HashMap::new(),
             widths: HashMap::new(),
             default_width: 556.0,
@@ -157,15 +159,186 @@ impl PdfFontInfo {
         if self.is_two_byte_cid {
             return self.default_width;
         }
-        match unicode.chars().next() {
-            Some(' ') => 278.0,
-            Some('i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|') => 278.0,
-            Some('m' | 'w' | 'M' | 'W') => 833.0,
-            Some(c) if c.is_ascii_uppercase() => 667.0,
-            Some(c) if c > '\u{2E80}' => 1000.0,
-            _ => self.default_width,
+        if let Some(ch) = unicode.chars().next() {
+            if let Some(afm_w) = standard14_afm_width(&self.postscript_name, self.bold, ch) {
+                return afm_w;
+            }
+            if ch > '\u{2E80}' {
+                return 1000.0;
+            }
         }
+        self.default_width
     }
+}
+
+fn is_standard14_font_name(ps_name: &str) -> bool {
+    let clean = ps_name
+        .to_ascii_lowercase()
+        .replace(['-', '_', ' ', ','], "");
+    matches!(
+        clean.as_str(),
+        "helvetica"
+            | "helveticabold"
+            | "helveticaoblique"
+            | "helveticaboldoblique"
+            | "arial"
+            | "arialmt"
+            | "arialbold"
+            | "arialboldmt"
+            | "arialitalic"
+            | "arialitalicmt"
+            | "timesroman"
+            | "timesbold"
+            | "timesitalic"
+            | "timesbolditalic"
+            | "timesnewroman"
+            | "timesnewromanpsmt"
+            | "timesnewromanpsboldmt"
+            | "courier"
+            | "courierbold"
+            | "courieroblique"
+            | "courierboldoblique"
+            | "couriernew"
+            | "couriernewpsmt"
+    )
+}
+
+fn standard14_afm_width(ps_name: &str, is_bold: bool, ch: char) -> Option<f64> {
+    let clean = ps_name
+        .to_ascii_lowercase()
+        .replace(['-', '_', ' ', ','], "");
+    if clean.starts_with("courier") {
+        return Some(600.0);
+    }
+    if clean.starts_with("times") {
+        let w = if is_bold {
+            match ch {
+                ' ' | ',' | '.' | ':' | ';' => 250,
+                '!' | '\'' | '|' | 'I' => 333,
+                '"' => 555,
+                '#' | '0'..='9' | '+' | '<' | '=' | '>' | '~' => 500,
+                '$' => 500,
+                '%' => 1000,
+                '&' => 833,
+                '(' | ')' | '-' | '[' | ']' | 'f' | 'r' | 't' => 333,
+                '*' => 500,
+                '/' | '\\' => 278,
+                '?' => 500,
+                '@' => 930,
+                'A' | 'C' | 'D' | 'H' | 'N' | 'R' | 'U' | 'V' | 'X' | 'Y' => 722,
+                'B' | 'E' | 'K' | 'S' | 'T' | 'Z' => 667,
+                'F' => 611,
+                'G' | 'O' | 'Q' => 778,
+                'J' => 500,
+                'L' => 667,
+                'M' => 944,
+                'P' => 611,
+                'W' => 1000,
+                '^' => 581,
+                '_' => 500,
+                '`' => 333,
+                'a' | 'g' | 'o' | 's' => 500,
+                'b' | 'd' | 'h' | 'k' | 'n' | 'p' | 'q' | 'u' | 'v' | 'x' | 'y' => 556,
+                'c' | 'e' | 'z' => 444,
+                'i' | 'l' => 278,
+                'j' => 333,
+                'm' => 833,
+                'w' => 722,
+                '{' | '}' => 394,
+                _ => return None,
+            }
+        } else {
+            match ch {
+                ' ' | ',' | '.' => 250,
+                '!' | '(' | ')' | '-' | 'I' | '[' | ']' | 'f' | 'r' => 333,
+                '"' => 408,
+                '#' | '$' | '0'..='9' | '_' | 'a' | 'b' | 'd' | 'g' | 'h' | 'k' | 'n' | 'o'
+                | 'p' | 'q' | 'u' | 'v' | 'x' | 'y' => 500,
+                '%' => 833,
+                '&' => 778,
+                '\'' => 180,
+                '*' => 500,
+                '+' | '<' | '=' | '>' => 564,
+                '/' | ':' | ';' | '\\' | 'i' | 'j' | 'l' | 't' => 278,
+                '?' | 'c' | 'e' | 'z' => 444,
+                '@' => 921,
+                'A' | 'D' | 'G' | 'H' | 'N' | 'O' | 'Q' | 'U' | 'V' | 'X' | 'Y' => 722,
+                'B' | 'C' | 'R' => 667,
+                'E' | 'L' | 'T' | 'Z' => 611,
+                'F' | 'P' | 'S' => 556,
+                'J' | 's' => 389,
+                'K' => 722,
+                'M' => 889,
+                'W' => 944,
+                '^' => 469,
+                '`' => 333,
+                'm' => 778,
+                'w' => 722,
+                '{' | '}' => 480,
+                '|' => 200,
+                '~' => 541,
+                _ => return None,
+            }
+        };
+        return Some(w as f64);
+    }
+    if clean.starts_with("helvetica") || clean.starts_with("arial") {
+        let w = if is_bold {
+            match ch {
+                ' ' | ',' | '.' | '/' | '\\' | 'I' | 'i' | 'j' | 'l' => 278,
+                '!' | '(' | ')' | '-' | ':' | ';' | '[' | ']' | 'f' | 't' => 333,
+                '"' => 474,
+                '#' | '$' | '0'..='9' | '_' | 'a' | 'c' | 'e' | 's' | 'v' | 'x' | 'y' => 556,
+                '%' => 889,
+                '&' | 'A' | 'B' | 'C' | 'D' | 'H' | 'K' | 'N' | 'R' | 'U' | 'V' | 'X' | 'Y' => 722,
+                '\'' => 238,
+                '*' | 'r' => 389,
+                '+' | '<' | '=' | '>' | '^' | '~' => 584,
+                '?' | 'E' | 'L' | 'P' | 'S' | 'T' | 'Z' | 'b' | 'd' | 'g' | 'h' | 'k' | 'n'
+                | 'o' | 'p' | 'q' | 'u' => 611,
+                '@' => 975,
+                'F' => 611,
+                'G' | 'O' | 'Q' => 778,
+                'J' => 556,
+                'M' => 833,
+                'W' => 944,
+                '`' => 333,
+                'm' => 889,
+                'w' => 778,
+                'z' => 500,
+                '{' | '}' => 389,
+                '|' => 280,
+                _ => return None,
+            }
+        } else {
+            match ch {
+                ' ' | '!' | ',' | '.' | '/' | ':' | ';' | 'I' | '[' | '\\' | ']' | 'f' | 't' => 278,
+                '"' => 355,
+                '#' | '$' | '0'..='9' | '?' | 'L' | '_' | 'a' | 'b' | 'd' | 'e' | 'g' | 'h'
+                | 'n' | 'o' | 'p' | 'q' | 'u' => 556,
+                '%' => 889,
+                '&' | 'A' | 'B' | 'E' | 'K' | 'P' | 'S' | 'V' | 'X' | 'Y' => 667,
+                '\'' => 191,
+                '(' | ')' | '-' | '`' | 'r' => 333,
+                '*' => 389,
+                '+' | '<' | '=' | '>' | '~' => 584,
+                '@' => 1015,
+                'C' | 'D' | 'H' | 'N' | 'R' | 'U' | 'w' => 722,
+                'F' | 'T' | 'Z' => 611,
+                'G' | 'O' | 'Q' => 778,
+                'J' | 'c' | 'k' | 's' | 'v' | 'x' | 'y' | 'z' => 500,
+                'M' | 'm' => 833,
+                'W' => 944,
+                '^' => 469,
+                'i' | 'j' | 'l' => 222,
+                '{' | '}' => 334,
+                '|' => 260,
+                _ => return None,
+            }
+        };
+        return Some(w as f64);
+    }
+    None
 }
 
 fn decode_win_ansi_byte(b: u8) -> char {
@@ -272,9 +445,17 @@ fn parse_single_font(doc: &Document, f_dict: &Dictionary) -> PdfFontInfo {
         }
     }
 
+    let has_authoritative_widths = !widths.is_empty()
+        || (is_type0
+            && f_dict
+                .get(b"DescendantFonts")
+                .is_ok())
+        || is_standard14_font_name(&base_font);
+
     PdfFontInfo {
         postscript_name: base_font,
         is_two_byte_cid: is_type0,
+        has_authoritative_widths,
         to_unicode,
         widths,
         default_width,

@@ -42,11 +42,21 @@ fn strip_subset_tag(ps_name: &str) -> String {
     }
 }
 
-fn is_non_orthogonal(g: &SourceGlyph) -> bool {
-    let m = g.text_matrix_user;
-    let axis_aligned = (m.b.abs() < 1e-3 && m.c.abs() < 1e-3)
-        || (m.a.abs() < 1e-3 && m.d.abs() < 1e-3);
-    !axis_aligned
+fn is_non_horizontal_or_unverified(g: &SourceGlyph) -> bool {
+    if !g.has_authoritative_advance {
+        return true;
+    }
+    // Check effective baseline direction `points[0] -> points[1]` in normalized `PagePoint` space:
+    // upright horizontal text advances strictly to the right (`dx > 0`) with zero vertical tilt (`|dy| <= 0.05 * dx`).
+    let dx = g.page_quad.points[1].x - g.page_quad.points[0].x;
+    let dy = g.page_quad.points[1].y - g.page_quad.points[0].y;
+    if dx <= 1e-4 || dy.abs() > dx * 0.05 {
+        return true;
+    }
+    // Also verify ascent vector `points[0] -> points[3]` points upward (`dy_up < 0`) without excessive shear
+    let ux = g.page_quad.points[3].x - g.page_quad.points[0].x;
+    let uy = g.page_quad.points[3].y - g.page_quad.points[0].y;
+    uy >= -1e-4 || ux.abs() > uy.abs() * 0.45
 }
 
 fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
@@ -57,17 +67,30 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
     // stamps/watermarks drawn later at the same Y never interleave letters into underlying body text.
     let mut runs: Vec<Vec<SourceGlyph>> = Vec::new();
     for g in glyphs.iter().filter(|g| !g.unicode.is_empty()).cloned() {
+        let g_non_horiz = is_non_horizontal_or_unverified(&g);
         let placed = if let Some(last_run) = runs.last_mut() {
             let prev = last_run.last().unwrap();
-            let dy = (g.page_quad.points[0].y - prev.page_quad.points[0].y).abs();
-            let tol_y = prev.font_size_pt.max(g.font_size_pt) * 0.40;
-            let prev_r = prev.page_quad.bounding_rect().x1;
-            let gx = g.page_quad.bounding_rect().x0;
-            dy <= tol_y
-                && g.render_mode == prev.render_mode
-                && g.invocation_path == prev.invocation_path
-                && gx >= prev_r - prev.font_size_pt * 0.30
-                && (gx - prev_r) <= prev.font_size_pt * 2.8
+            let prev_non_horiz = is_non_horizontal_or_unverified(prev);
+            if g_non_horiz && prev_non_horiz {
+                // Group contiguous rotated run glyphs emitted sequentially
+                let dist = (g.page_quad.points[0].x - prev.page_quad.points[0].x)
+                    .hypot(g.page_quad.points[0].y - prev.page_quad.points[0].y);
+                g.render_mode == prev.render_mode
+                    && g.invocation_path == prev.invocation_path
+                    && dist <= prev.font_size_pt * 3.0
+            } else if !g_non_horiz && !prev_non_horiz {
+                let dy = (g.page_quad.points[0].y - prev.page_quad.points[0].y).abs();
+                let tol_y = prev.font_size_pt.max(g.font_size_pt) * 0.40;
+                let prev_r = prev.page_quad.bounding_rect().x1;
+                let gx = g.page_quad.bounding_rect().x0;
+                dy <= tol_y
+                    && g.render_mode == prev.render_mode
+                    && g.invocation_path == prev.invocation_path
+                    && gx >= prev_r - prev.font_size_pt * 0.30
+                    && (gx - prev_r) <= prev.font_size_pt * 2.8
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -78,7 +101,7 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
         }
     }
 
-    // Step 2: Sort runs top-to-bottom, left-to-right, and merge non-overlapping runs on the same baseline
+    // Step 2: Sort runs top-to-bottom, left-to-right, and merge non-overlapping horizontal runs on the same baseline
     runs.sort_by(|ra, rb| {
         let ay = ra[0].page_quad.points[0].y;
         let by = rb[0].page_quad.points[0].y;
@@ -97,19 +120,26 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
 
     let mut raw_groups: Vec<Vec<SourceGlyph>> = Vec::new();
     for run in runs {
+        let run_non_horiz = run.iter().any(is_non_horizontal_or_unverified);
         let ry = run[0].page_quad.points[0].y;
         let rx0 = run[0].page_quad.bounding_rect().x0;
-        let placed = if let Some(last_grp) = raw_groups.last_mut() {
-            let prev = last_grp.last().unwrap();
-            let py = prev.page_quad.points[0].y;
-            let px_right = prev.page_quad.bounding_rect().x1;
-            let tol_y = prev.font_size_pt.max(run[0].font_size_pt) * 0.42;
-            let h_gap = rx0 - px_right;
-            (ry - py).abs() <= tol_y
-                && run[0].render_mode == prev.render_mode
-                && run[0].invocation_path == prev.invocation_path
-                && h_gap >= -prev.font_size_pt * 0.25
-                && h_gap <= prev.font_size_pt * 2.8
+        let placed = if !run_non_horiz {
+            if let Some(last_grp) = raw_groups.last_mut() {
+                let prev_non_horiz = last_grp.iter().any(is_non_horizontal_or_unverified);
+                let prev = last_grp.last().unwrap();
+                let py = prev.page_quad.points[0].y;
+                let px_right = prev.page_quad.bounding_rect().x1;
+                let tol_y = prev.font_size_pt.max(run[0].font_size_pt) * 0.42;
+                let h_gap = rx0 - px_right;
+                !prev_non_horiz
+                    && (ry - py).abs() <= tol_y
+                    && run[0].render_mode == prev.render_mode
+                    && run[0].invocation_path == prev.invocation_path
+                    && h_gap >= -prev.font_size_pt * 0.25
+                    && h_gap <= prev.font_size_pt * 2.8
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -122,7 +152,10 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
 
     let mut lines = Vec::new();
     for mut grp in raw_groups {
-        grp.sort_by(|a, b| a.page_quad.points[0].x.total_cmp(&b.page_quad.points[0].x));
+        let is_skewed = grp.iter().any(is_non_horizontal_or_unverified);
+        if !is_skewed {
+            grp.sort_by(|a, b| a.page_quad.points[0].x.total_cmp(&b.page_quad.points[0].x));
+        }
         let mut bounds = grp[0].page_quad.bounding_rect();
         for item in &grp[1..] {
             bounds = bounds.union(&item.page_quad.bounding_rect());
@@ -138,7 +171,7 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
             bold: dom.bold,
             is_clipping: grp.iter().any(|g| g.is_clipping()),
             is_invisible_ocr: grp.iter().all(|g| g.is_invisible_ocr()),
-            is_skewed: grp.iter().any(is_non_orthogonal),
+            is_skewed,
             invocation_path: dom.invocation_path.clone(),
             bounds,
             glyphs: grp,

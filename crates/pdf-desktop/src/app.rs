@@ -16,7 +16,7 @@ use pdf_core::export::{
     pdf_has_digital_signature, FileFingerprint, SaveCoordinator, SaveOutcome,
 };
 use pdf_core::geometry::{PageBoxSpec, PageRotation, RectPt};
-use pdf_core::rendering::{open_pdf_session, PageRenderer, RgbaBitmap};
+use pdf_core::rendering::{open_pdf_session, MemoryBudgetCache, PageRenderer, RgbaBitmap};
 use pdf_core::typography::FontCatalog;
 use pdf_core::PdfCoreError;
 
@@ -35,11 +35,33 @@ use crate::scheduler::{
 use crate::theme::{apply_modern_theme, install_cjk_ui_fonts, ThemePreference, ThemeTokens};
 use crate::viewport::ViewportState;
 
+const GPU_PAGE_CACHE_CAP_BYTES: usize = 160 * 1024 * 1024;
+const GPU_THUMB_CACHE_CAP_BYTES: usize = 48 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDecision {
     AllowImmediateClose,
     PromptUnsavedChanges,
     WaitInflightSave,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingOpenRequest {
+    PickFileDialog,
+    DiskPath(PathBuf),
+    MemoryBytes {
+        display_name: String,
+        path: Option<PathBuf>,
+        bytes: Vec<u8>,
+    },
+    BuiltinElectronicSample,
+    BuiltinScannedSample,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDisposition {
+    Opened,
+    DeferredPendingUnsavedConfirmation,
 }
 
 enum AsyncSaveMessage {
@@ -48,6 +70,7 @@ enum AsyncSaveMessage {
         path: PathBuf,
         result: Result<SaveOutcome, String>,
         close_after: bool,
+        open_after: Option<PendingOpenRequest>,
     },
 }
 
@@ -91,19 +114,23 @@ pub struct PdfEditorApp {
 
     scheduler: Option<PriorityScheduler>,
     generation: u64,
-    page_textures: HashMap<(u32, RevisionId, u32), egui::TextureHandle>,
+    page_textures: MemoryBudgetCache<(u32, RevisionId, u32), egui::TextureHandle>,
     requested_page_renders: HashSet<(u32, RevisionId, u32)>,
     original_textures: HashMap<u32, egui::TextureHandle>,
     requested_originals: HashSet<u32>,
-    thumbnail_textures: HashMap<(u32, RevisionId), egui::TextureHandle>,
+    thumbnail_textures: MemoryBudgetCache<(u32, RevisionId), egui::TextureHandle>,
     requested_thumbnails: HashSet<(u32, RevisionId)>,
-    clean_surface_tex: Option<(BlockId, RevisionId, egui::TextureHandle)>,
+    /// B7: Pinned clean surface for `editor.active_block` — never overwritten by hover prewarming!
+    active_clean_surface: Option<(BlockId, RevisionId, egui::TextureHandle)>,
+    /// Separate hover prewarm slot!
+    prewarmed_clean_surface: Option<(BlockId, RevisionId, egui::TextureHandle)>,
     ocr_completed_pages: HashSet<u32>,
     ocr_inflight_pages: HashSet<u32>,
 
     status_banner: Option<String>,
     password_modal: Option<PasswordModalState>,
     show_close_modal: bool,
+    pending_open_modal: Option<PendingOpenRequest>,
     show_signature_confirm_modal: Option<PathBuf>,
     allow_verified_close: bool,
 }
@@ -144,18 +171,20 @@ impl PdfEditorApp {
             save_rx,
             scheduler: None,
             generation: 1,
-            page_textures: HashMap::new(),
+            page_textures: MemoryBudgetCache::new(GPU_PAGE_CACHE_CAP_BYTES),
             requested_page_renders: HashSet::new(),
             original_textures: HashMap::new(),
             requested_originals: HashSet::new(),
-            thumbnail_textures: HashMap::new(),
+            thumbnail_textures: MemoryBudgetCache::new(GPU_THUMB_CACHE_CAP_BYTES),
             requested_thumbnails: HashSet::new(),
-            clean_surface_tex: None,
+            active_clean_surface: None,
+            prewarmed_clean_surface: None,
             ocr_completed_pages: HashSet::new(),
             ocr_inflight_pages: HashSet::new(),
             status_banner: None,
             password_modal: None,
             show_close_modal: false,
+            pending_open_modal: None,
             show_signature_confirm_modal: None,
             allow_verified_close: false,
         }
@@ -171,6 +200,11 @@ impl PdfEditorApp {
         app.prefs = prefs;
         app.theme_pref = theme_pref;
         app.tokens = tokens;
+        if app.assets.models_dir.is_none() {
+            app.status_banner = Some(
+                "提示：未检测到 assets/models 离线 PP-OCRv4 模型，电子矢量编辑与框选擦除仍可正常使用".into(),
+            );
+        }
         app.scheduler = Some(PriorityScheduler::spawn(
             Some(cc.egui_ctx.clone()),
             app.assets.models_dir.clone(),
@@ -181,6 +215,58 @@ impl PdfEditorApp {
             let _ = app.open_pdf_from_disk(&path);
         }
         app
+    }
+
+    /// B6: Routes any user-triggered document open/replace action through an unsaved-work confirmation check!
+    pub fn request_open_document(&mut self, req: PendingOpenRequest) -> OpenDisposition {
+        if self.save_coordinator.has_inflight_saves() || self.has_unsaved_changes() {
+            self.pending_open_modal = Some(req);
+            return OpenDisposition::DeferredPendingUnsavedConfirmation;
+        }
+        self.execute_open_request_now(req);
+        OpenDisposition::Opened
+    }
+
+    fn execute_open_request_now(&mut self, req: PendingOpenRequest) {
+        match req {
+            PendingOpenRequest::PickFileDialog => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("打开 PDF 文件")
+                    .add_filter("PDF 文档 (*.pdf)", &["pdf"])
+                    .pick_file()
+                {
+                    let _ = self.open_pdf_from_disk(&path);
+                }
+            }
+            PendingOpenRequest::DiskPath(path) => {
+                let _ = self.open_pdf_from_disk(&path);
+            }
+            PendingOpenRequest::MemoryBytes {
+                display_name,
+                path,
+                bytes,
+            } => {
+                let _ = self.open_pdf_bytes(display_name, path, bytes, None);
+            }
+            PendingOpenRequest::BuiltinElectronicSample => {
+                let bytes = generate_electronic_contract_sample(&mut self.catalog);
+                let _ = self.open_pdf_bytes(
+                    "技术服务与软件定制合同（示例）.pdf".into(),
+                    None,
+                    bytes,
+                    None,
+                );
+            }
+            PendingOpenRequest::BuiltinScannedSample => {
+                let bytes = generate_scanned_agreement_sample(&mut self.catalog);
+                let _ = self.open_pdf_bytes(
+                    "房屋租赁补充协议（扫描示例）.pdf".into(),
+                    None,
+                    bytes,
+                    None,
+                );
+            }
+        }
     }
 
     pub fn open_pdf_from_disk(&mut self, path: &Path) -> Result<(), String> {
@@ -219,7 +305,8 @@ impl PdfEditorApp {
                 self.requested_originals.clear();
                 self.thumbnail_textures.clear();
                 self.requested_thumbnails.clear();
-                self.clean_surface_tex = None;
+                self.active_clean_surface = None;
+                self.prewarmed_clean_surface = None;
                 self.ocr_completed_pages.clear();
                 self.ocr_inflight_pages.clear();
                 self.generation += 1;
@@ -276,7 +363,6 @@ impl PdfEditorApp {
     }
 
     pub fn set_compare_original(&mut self, comparing: bool) {
-        // Must preserve zoom, pan_offset, AND uncommitted active draft!
         self.viewport.comparing_original = comparing;
         if comparing {
             self.request_original_page_render(self.current_page);
@@ -287,21 +373,7 @@ impl PdfEditorApp {
         let Some(sess) = &self.session else {
             return false;
         };
-        if sess.is_dirty() {
-            return true;
-        }
-        if self.editor.is_active() {
-            if let Some(bid) = self.editor.active_block {
-                if let Some(blk) = sess.block(bid) {
-                    if blk.current.plain_text() != self.editor.draft_plain_text()
-                        || blk.geometry != self.editor.draft_geometry
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        sess.is_dirty() || self.editor.has_uncommitted_mutation(sess)
     }
 
     pub fn evaluate_close_request(&mut self, simulated_inflight_save: bool) -> CloseDecision {
@@ -318,6 +390,72 @@ impl PdfEditorApp {
         CloseDecision::AllowImmediateClose
     }
 
+    /// B7 helper: Accepts a completed clean surface bitmap and stores it in `active_clean_surface`
+    /// if it matches `editor.active_block`, OR in `prewarmed_clean_surface` if it was a hover prewarm!
+    pub fn store_clean_surface_texture(
+        &mut self,
+        block_id: BlockId,
+        revision: RevisionId,
+        tex: egui::TextureHandle,
+    ) {
+        if self.editor.active_block == Some(block_id) {
+            self.active_clean_surface = Some((block_id, revision, tex));
+            self.editor.notify_clean_surface_ready(block_id);
+        } else {
+            self.prewarmed_clean_surface = Some((block_id, revision, tex));
+        }
+    }
+
+    pub fn has_pinned_clean_surface_for_active_block(&self) -> bool {
+        let (Some(sess), Some(active_id)) = (&self.session, self.editor.active_block) else {
+            return false;
+        };
+        let rev = sess.current_revision();
+        self.active_clean_surface
+            .as_ref()
+            .is_some_and(|(bid, r, _)| *bid == active_id && *r == rev)
+            || self
+                .prewarmed_clean_surface
+                .as_ref()
+                .is_some_and(|(bid, r, _)| *bid == active_id && *r == rev)
+    }
+
+    fn clear_job_tracking_keys(&mut self, keys: impl IntoIterator<Item = JobKey>) {
+        for k in keys {
+            match k.kind {
+                JobKind::FullPageRender {
+                    dpi_milli: 36_000,
+                    original: false,
+                } => {
+                    self.requested_thumbnails.remove(&(k.page_index, k.revision));
+                }
+                JobKind::FullPageRender {
+                    dpi_milli,
+                    original: false,
+                } => {
+                    self.requested_page_renders
+                        .remove(&(k.page_index, k.revision, dpi_milli));
+                }
+                JobKind::FullPageRender {
+                    original: true, ..
+                } => {
+                    self.requested_originals.remove(&k.page_index);
+                }
+                JobKind::PageOcr => {
+                    self.ocr_inflight_pages.remove(&k.page_index);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn enqueue_scheduled_job(&mut self, job: ScheduledJob) {
+        if let Some(sched) = &self.scheduler {
+            let evicted = sched.enqueue(job);
+            self.clear_job_tracking_keys(evicted);
+        }
+    }
+
     fn active_view_identity(&self) -> Option<ActiveViewIdentity> {
         let sess = self.session.as_ref()?;
         Some(ActiveViewIdentity {
@@ -329,21 +467,23 @@ impl PdfEditorApp {
 
     fn current_dpi_bucket(&self, ppp: f32) -> u32 {
         let raw_dpi = (72.0 * self.viewport.zoom * ppp as f64).clamp(72.0, 288.0);
-        // Quantize to 24-DPI steps so smooth zoom reuses crisp cached textures without thrashing
         let stepped = ((raw_dpi / 24.0).round() * 24.0) as u32;
         stepped.clamp(72, 288) * 1000
     }
 
     fn schedule_visible_page_jobs(&mut self) {
-        let (Some(sess), Some(sched)) = (&self.session, &self.scheduler) else {
+        let Some(sess) = self.session.clone() else {
             return;
         };
+        if self.scheduler.is_none() {
+            return;
+        }
         let rev = sess.current_revision();
         let page = self.current_page;
         let dpi_milli = self.current_dpi_bucket(1.25);
 
         if self.requested_page_renders.insert((page, rev, dpi_milli)) {
-            sched.enqueue(ScheduledJob {
+            self.enqueue_scheduled_job(ScheduledJob {
                 priority: JobPriority::P1VisiblePageRender,
                 key: JobKey {
                     doc_id: sess.doc_id,
@@ -363,9 +503,8 @@ impl PdfEditorApp {
             });
         }
 
-        // Trigger offline pure-Rust OCR automatically once per page if page has no native blocks or has raster content
         if !self.ocr_completed_pages.contains(&page) && self.ocr_inflight_pages.insert(page) {
-            sched.enqueue(ScheduledJob {
+            self.enqueue_scheduled_job(ScheduledJob {
                 priority: JobPriority::P2PageOcrAndAnalysis,
                 key: JobKey {
                     doc_id: sess.doc_id,
@@ -380,10 +519,17 @@ impl PdfEditorApp {
             });
         }
 
-        // Queue P4 thumbnails
-        for p in 0..self.page_count {
-            if self.requested_thumbnails.insert((p, rev)) {
-                sched.enqueue(ScheduledJob {
+        // M11: Schedule bounded window of thumbnails around `current_page` (fits comfortably inside 32-slot P4 queue!)
+        let start_p = page.saturating_sub(8);
+        let end_p = (page + 15).min(self.page_count.saturating_sub(1));
+        for p in start_p..=end_p {
+            if self.page_count == 0 {
+                break;
+            }
+            if self.thumbnail_textures.get(&(p, rev)).is_none()
+                && self.requested_thumbnails.insert((p, rev))
+            {
+                self.enqueue_scheduled_job(ScheduledJob {
                     priority: JobPriority::P4Thumbnail,
                     key: JobKey {
                         doc_id: sess.doc_id,
@@ -405,22 +551,45 @@ impl PdfEditorApp {
         }
     }
 
-    fn request_clean_surface(&mut self, block_id: BlockId, ppp: f32) {
-        let (Some(sess), Some(sched)) = (&self.session, &self.scheduler) else {
+    fn request_clean_surface(&mut self, block_id: BlockId, is_hover_prewarm: bool, ppp: f32) {
+        let Some(sess) = self.session.clone() else {
             return;
         };
         let rev = sess.current_revision();
-        if self
-            .clean_surface_tex
+
+        // Promote prewarmed texture into `active_clean_surface` immediately if already rendered!
+        if !is_hover_prewarm {
+            if self
+                .active_clean_surface
+                .as_ref()
+                .is_some_and(|(bid, r, _)| *bid == block_id && *r == rev)
+            {
+                self.editor.notify_clean_surface_ready(block_id);
+                return;
+            }
+            if let Some((bid, r, tex)) = self.prewarmed_clean_surface.take() {
+                if bid == block_id && r == rev {
+                    self.active_clean_surface = Some((bid, r, tex));
+                    self.editor.notify_clean_surface_ready(block_id);
+                    return;
+                }
+            }
+        } else if self
+            .prewarmed_clean_surface
             .as_ref()
             .is_some_and(|(bid, r, _)| *bid == block_id && *r == rev)
         {
-            self.editor.notify_clean_surface_ready(block_id);
             return;
         }
+
         let dpi_milli = self.current_dpi_bucket(ppp);
-        sched.enqueue(ScheduledJob {
-            priority: JobPriority::P0ActiveEditCleanSurface,
+        let priority = if is_hover_prewarm {
+            JobPriority::P1VisiblePageRender
+        } else {
+            JobPriority::P0ActiveEditCleanSurface
+        };
+        self.enqueue_scheduled_job(ScheduledJob {
+            priority,
             key: JobKey {
                 doc_id: sess.doc_id,
                 revision: rev,
@@ -432,7 +601,7 @@ impl PdfEditorApp {
                 },
             },
             request: WorkerRequest::CleanEditingSurface {
-                session: sess.clone(),
+                session: sess,
                 block_id,
                 dpi: dpi_milli as f32 / 1000.0,
             },
@@ -440,14 +609,14 @@ impl PdfEditorApp {
     }
 
     fn request_original_page_render(&mut self, page: u32) {
-        let (Some(sess), Some(sched)) = (&self.session, &self.scheduler) else {
+        let Some(sess) = self.session.clone() else {
             return;
         };
         if !self.requested_originals.insert(page) {
             return;
         }
         let dpi_milli = self.current_dpi_bucket(1.25);
-        sched.enqueue(ScheduledJob {
+        self.enqueue_scheduled_job(ScheduledJob {
             priority: JobPriority::P1VisiblePageRender,
             key: JobKey {
                 doc_id: sess.doc_id,
@@ -460,7 +629,7 @@ impl PdfEditorApp {
                 },
             },
             request: WorkerRequest::FullPageRender {
-                session: sess.clone(),
+                session: sess,
                 dpi: dpi_milli as f32 / 1000.0,
                 original: true,
             },
@@ -468,7 +637,7 @@ impl PdfEditorApp {
     }
 
     fn request_region_repair(&mut self, page_rect: RectPt, erase_only: bool) {
-        let (Some(sess), Some(sched)) = (&self.session, &self.scheduler) else {
+        let Some(sess) = self.session.clone() else {
             return;
         };
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -485,7 +654,7 @@ impl PdfEditorApp {
             "正在离线识别框选区域文字…".into()
         });
 
-        sched.enqueue(ScheduledJob {
+        self.enqueue_scheduled_job(ScheduledJob {
             priority: JobPriority::P0ActiveEditCleanSurface,
             key: JobKey {
                 doc_id: sess.doc_id,
@@ -495,7 +664,7 @@ impl PdfEditorApp {
                 kind: JobKind::RegionOcr { region_hash },
             },
             request: WorkerRequest::RegionOcr {
-                session: sess.clone(),
+                session: sess,
                 region_page_rect: page_rect,
                 erase_only,
             },
@@ -510,10 +679,11 @@ impl PdfEditorApp {
                     path,
                     result,
                     close_after,
+                    open_after,
                 } => match result {
                     Ok(outcome) => {
                         if let Some(sess) = &mut self.session {
-                            if sess.doc_id == doc_id {
+                            if sess.doc_id == doc_id && outcome.doc_id == doc_id {
                                 sess.mark_saved(outcome.saved_revision);
                                 self.current_file_path = Some(path.clone());
                                 self.file_baseline = Some(outcome.new_fingerprint);
@@ -529,7 +699,9 @@ impl PdfEditorApp {
                             path.display(),
                             outcome.bytes_written as f64 / 1024.0
                         ));
-                        if close_after && !self.has_unsaved_changes() {
+                        if let Some(next_open) = open_after {
+                            self.execute_open_request_now(next_open);
+                        } else if close_after && !self.has_unsaved_changes() {
                             self.allow_verified_close = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -542,19 +714,27 @@ impl PdfEditorApp {
             }
         }
 
-        let (Some(active), Some(sched)) = (self.active_view_identity(), &self.scheduler) else {
+        let Some(active) = self.active_view_identity() else {
             return;
         };
-        let completed: Vec<CompletedJob> = sched.drain_fresh_results(active);
+        let (completed, stale_keys): (Vec<CompletedJob>, Vec<JobKey>) = match &self.scheduler {
+            Some(sched) => sched.drain_results(active),
+            None => return,
+        };
+        self.clear_job_tracking_keys(stale_keys);
+
         for job in completed {
             match (job.key.kind, job.payload) {
                 (
                     JobKind::CleanEditingSurface { block_id, .. },
                     WorkerResultPayload::Bitmap(bmp),
                 ) => {
-                    let tex = bitmap_to_texture(ctx, "layer2_clean_surface", &bmp);
-                    self.clean_surface_tex = Some((block_id, job.key.revision, tex));
-                    self.editor.notify_clean_surface_ready(block_id);
+                    let tex = bitmap_to_texture(
+                        ctx,
+                        &format!("clean_b{}_r{}", block_id.0, job.key.revision.0),
+                        &bmp,
+                    );
+                    self.store_clean_surface_texture(block_id, job.key.revision, tex);
                 }
                 (
                     JobKind::FullPageRender {
@@ -563,27 +743,26 @@ impl PdfEditorApp {
                     },
                     WorkerResultPayload::Bitmap(bmp),
                 ) => {
+                    self.requested_thumbnails
+                        .remove(&(job.key.page_index, job.key.revision));
+                    let byte_len = bmp.byte_len();
                     let tex = bitmap_to_texture(
                         ctx,
                         &format!("thumb_p{}_r{}", job.key.page_index, job.key.revision.0),
                         &bmp,
                     );
                     self.thumbnail_textures
-                        .insert((job.key.page_index, job.key.revision), tex);
+                        .insert((job.key.page_index, job.key.revision), tex, byte_len);
                 }
                 (
                     JobKind::FullPageRender {
-                        dpi_milli,
-                        original: true,
+                        original: true, ..
                     },
                     WorkerResultPayload::Bitmap(bmp),
                 ) => {
-                    let _ = dpi_milli;
-                    let tex = bitmap_to_texture(
-                        ctx,
-                        &format!("orig_p{}", job.key.page_index),
-                        &bmp,
-                    );
+                    self.requested_originals.remove(&job.key.page_index);
+                    let tex =
+                        bitmap_to_texture(ctx, &format!("orig_p{}", job.key.page_index), &bmp);
                     self.original_textures.insert(job.key.page_index, tex);
                 }
                 (
@@ -593,38 +772,59 @@ impl PdfEditorApp {
                     },
                     WorkerResultPayload::Bitmap(bmp),
                 ) => {
+                    self.requested_page_renders.remove(&(
+                        job.key.page_index,
+                        job.key.revision,
+                        dpi_milli,
+                    ));
+                    let byte_len = bmp.byte_len();
                     let tex = bitmap_to_texture(
                         ctx,
-                        &format!("page_p{}_r{}_{}", job.key.page_index, job.key.revision.0, dpi_milli),
+                        &format!(
+                            "page_p{}_r{}_{}",
+                            job.key.page_index, job.key.revision.0, dpi_milli
+                        ),
                         &bmp,
                     );
-                    self.page_textures
-                        .insert((job.key.page_index, job.key.revision, dpi_milli), tex);
+                    self.page_textures.insert(
+                        (job.key.page_index, job.key.revision, dpi_milli),
+                        tex,
+                        byte_len,
+                    );
                 }
                 (JobKind::PageOcr, WorkerResultPayload::OcrBlocks(blocks)) => {
                     self.ocr_inflight_pages.remove(&job.key.page_index);
                     self.ocr_completed_pages.insert(job.key.page_index);
+                    let protected = self.editor.active_block;
                     if let Some(sess) = &mut self.session {
                         let count = blocks.len();
                         if count > 0 {
-                            sess.populate_detected_scan_blocks(job.key.page_index, blocks);
+                            sess.populate_detected_scan_blocks(
+                                job.key.page_index,
+                                blocks,
+                                protected,
+                            );
                             self.status_banner = Some(format!(
                                 "离线 OCR 完成：本页识别出 {count} 处可编辑扫描文字区域（单击即可修改）"
                             ));
                         }
                     }
                 }
+                (JobKind::PageOcr, WorkerResultPayload::OcrUnavailable(reason)) => {
+                    self.ocr_inflight_pages.remove(&job.key.page_index);
+                    self.ocr_completed_pages.insert(job.key.page_index);
+                    self.status_banner = Some(format!(
+                        "离线自动 OCR 未启用：{reason}（仍可使用框选智能擦除或编辑矢量文字）"
+                    ));
+                }
                 (
                     JobKind::RegionOcr { .. },
                     WorkerResultPayload::RegionBlock { block, erase_only },
                 ) => {
+                    // B3: Use `insert_scan_region_block` so `SourceAnchor::ScanRegion { original_bounds, .. }`
+                    // is preserved for Telea background repair!
                     let inserted_id = self.session.as_mut().map(|sess| {
-                        let (new_id, _) = sess.insert_new_block(
-                            job.key.page_index,
-                            BlockEngineKind::ScannedImage,
-                            block.current,
-                            block.geometry,
-                        );
+                        let (new_id, _) = sess.insert_scan_region_block(block);
                         new_id
                     });
                     if let Some(new_id) = inserted_id {
@@ -636,12 +836,13 @@ impl PdfEditorApp {
                             if let Some(sess) = &self.session {
                                 self.editor.begin_editing(sess, new_id, &mut self.catalog);
                             }
-                            self.request_clean_surface(new_id, ctx.pixels_per_point());
+                            self.request_clean_surface(new_id, false, ctx.pixels_per_point());
                             self.status_banner = Some("已框选识别区域，可直接输入替换文字".into());
                         }
                     }
                 }
                 (_, WorkerResultPayload::Error(e)) => {
+                    self.clear_job_tracking_keys(std::iter::once(job.key));
                     self.status_banner = Some(format!("后台任务提示：{e}"));
                 }
                 _ => {}
@@ -650,27 +851,22 @@ impl PdfEditorApp {
     }
 
     fn on_revision_changed(&mut self) {
-        self.clean_surface_tex = None;
+        self.active_clean_surface = None;
+        self.prewarmed_clean_surface = None;
         self.canvas_state.prewarmed_block = None;
-        self.original_textures.remove(&self.current_page);
-        self.requested_originals.remove(&self.current_page);
-        if let (Some(active), Some(sched)) = (self.active_view_identity(), &self.scheduler) {
-            sched.prune_stale(active);
-        }
+        let pruned = match (self.active_view_identity(), &self.scheduler) {
+            (Some(active), Some(sched)) => sched.prune_stale(active),
+            _ => Vec::new(),
+        };
+        self.clear_job_tracking_keys(pruned);
         self.schedule_visible_page_jobs();
     }
 
-    fn trigger_open_file_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("打开 PDF 文件")
-            .add_filter("PDF 文档 (*.pdf)", &["pdf"])
-            .pick_file()
-        {
-            let _ = self.open_pdf_from_disk(&path);
+    fn commit_active_draft_if_any(&mut self) -> bool {
+        if self.editor.ime.is_composing() {
+            self.status_banner = Some("请先按空格或回车确认当前输入法候选词后再执行此操作".into());
+            return false;
         }
-    }
-
-    fn commit_active_draft_if_any(&mut self) {
         if self.editor.is_active() {
             if let Some(sess) = &mut self.session {
                 if self.editor.commit_to_document(sess).is_some() {
@@ -679,10 +875,20 @@ impl PdfEditorApp {
             }
             self.canvas_state.toolbar_anchor = None;
         }
+        true
     }
 
-    fn trigger_save(&mut self, force_save_as: bool, close_after: bool, ctx: &egui::Context) {
-        self.commit_active_draft_if_any();
+    fn trigger_save(
+        &mut self,
+        force_save_as: bool,
+        close_after: bool,
+        open_after: Option<PendingOpenRequest>,
+        ctx: &egui::Context,
+    ) {
+        // M8: Never wipe unresolved OS IME composition on Ctrl+S!
+        if !self.commit_active_draft_if_any() {
+            return;
+        }
         let Some(sess) = self.session.clone() else {
             return;
         };
@@ -714,7 +920,14 @@ impl PdfEditorApp {
             return;
         }
 
-        self.spawn_background_save(sess, dest, force_save_as, close_after, ctx.clone());
+        self.spawn_background_save(
+            sess,
+            dest,
+            force_save_as,
+            close_after,
+            open_after,
+            ctx.clone(),
+        );
     }
 
     fn spawn_background_save(
@@ -723,6 +936,7 @@ impl PdfEditorApp {
         dest: PathBuf,
         is_save_as: bool,
         close_after: bool,
+        open_after: Option<PendingOpenRequest>,
         ctx: egui::Context,
     ) {
         let baseline = if is_save_as || self.current_file_path.as_ref() != Some(&dest) {
@@ -731,26 +945,31 @@ impl PdfEditorApp {
             self.file_baseline
         };
         let coord = self.save_coordinator.clone();
+        // B1: Allocate monotonic request sequence synchronously on the UI thread!
+        let req_seq = coord.allocate_request_seq();
         let tx = self.save_tx.clone();
         let doc_id = sess_snapshot.doc_id;
         self.status_banner = Some("正在校验并原子写入 PDF 文件…".into());
 
         thread::spawn(move || {
             let res = coord
-                .save_session_to_path(sess_snapshot, &dest, baseline)
+                .save_session_with_seq(req_seq, sess_snapshot, &dest, baseline)
                 .map_err(|e| e.to_string());
             let _ = tx.send(AsyncSaveMessage::Completed {
                 doc_id,
                 path: dest,
                 result: res,
                 close_after,
+                open_after,
             });
             ctx.request_repaint();
         });
     }
 
     fn trigger_export_png(&mut self) {
-        self.commit_active_draft_if_any();
+        if !self.commit_active_draft_if_any() {
+            return;
+        }
         let Some(sess) = &self.session else {
             return;
         };
@@ -823,7 +1042,7 @@ impl PdfEditorApp {
                         .on_hover_text("打开本地 PDF 文档 (Ctrl+O)")
                         .clicked()
                     {
-                        self.trigger_open_file_dialog();
+                        self.request_open_document(PendingOpenRequest::PickFileDialog);
                     }
 
                     let has_doc = self.session.is_some();
@@ -832,7 +1051,7 @@ impl PdfEditorApp {
                         .on_hover_text("保存修改 (Ctrl+S)")
                         .clicked()
                     {
-                        self.trigger_save(false, false, &ctx);
+                        self.trigger_save(false, false, None, &ctx);
                     }
 
                     ui.separator();
@@ -874,7 +1093,6 @@ impl PdfEditorApp {
                         }
                     }
 
-                    // Centered filename + dirty dot
                     let title_txt = if self.session.is_some() {
                         let dirty_dot = if self.has_unsaved_changes() { "  •" } else { "" };
                         format!("{}{}", self.document_title, dirty_dot)
@@ -890,7 +1108,6 @@ impl PdfEditorApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // `⋯` Overflow & Settings Menu
                         ui.menu_button("⋯", |ui| {
                             ui.label(egui::RichText::new("界面外观").strong());
                             for pref in [
@@ -945,12 +1162,11 @@ impl PdfEditorApp {
                             }
                         });
 
-                        // `导出 ▾` Menu (strictly v1 scope: Save As PDF + Export Page PNG)
                         ui.add_enabled_ui(has_doc, |ui| {
                             ui.menu_button("导出 ▾", |ui| {
                                 if ui.button("另存为 PDF… (Ctrl+Shift+S)").clicked() {
                                     ui.close();
-                                    self.trigger_save(true, false, &ctx);
+                                    self.trigger_save(true, false, None, &ctx);
                                 }
                                 if ui.button("导出当前页为 PNG 图片…").clicked() {
                                     ui.close();
@@ -959,7 +1175,6 @@ impl PdfEditorApp {
                             });
                         });
 
-                        // `对比原稿` (supports click-to-toggle AND press-and-hold!)
                         if has_doc {
                             let cmp_btn = egui::Button::new(
                                 egui::RichText::new("对比原稿").color(
@@ -1071,15 +1286,18 @@ impl PdfEditorApp {
                                     .map(|s| s.media_box.width())
                                     .unwrap_or(595.0);
                                 let avail = ui.ctx().content_rect().size()
-                                    - egui::vec2(if self.prefs.show_thumbnails { 160.0 } else { 0.0 }, 90.0);
+                                    - egui::vec2(
+                                        if self.prefs.show_thumbnails {
+                                            160.0
+                                        } else {
+                                            0.0
+                                        },
+                                        90.0,
+                                    );
                                 self.viewport.fit_page_width(avail, pw);
                                 self.schedule_visible_page_jobs();
                             }
-                            if ui
-                                .button("+")
-                                .on_hover_text("放大视图")
-                                .clicked()
-                            {
+                            if ui.button("+").on_hover_text("放大视图").clicked() {
                                 self.viewport.zoom = (self.viewport.zoom * 1.15).clamp(0.35, 4.0);
                                 self.schedule_visible_page_jobs();
                             }
@@ -1091,11 +1309,7 @@ impl PdfEditorApp {
                                 self.viewport.zoom = 1.0;
                                 self.schedule_visible_page_jobs();
                             }
-                            if ui
-                                .button("−")
-                                .on_hover_text("缩小视图")
-                                .clicked()
-                            {
+                            if ui.button("−").on_hover_text("缩小视图").clicked() {
                                 self.viewport.zoom = (self.viewport.zoom / 1.15).clamp(0.35, 4.0);
                                 self.schedule_visible_page_jobs();
                             }
@@ -1106,13 +1320,12 @@ impl PdfEditorApp {
     }
 
     fn render_thumbnail_rail(&mut self, ui: &mut egui::Ui) {
-        let Some(sess) = &self.session else {
+        let Some(rev) = self.session.as_ref().map(|s| s.current_revision()) else {
             return;
         };
         if !self.prefs.show_thumbnails {
             return;
         }
-        let rev = sess.current_revision();
         let rail_frame = egui::Frame::NONE
             .fill(self.tokens.app_chrome)
             .inner_margin(egui::Margin::symmetric(10, 10))
@@ -1144,7 +1357,8 @@ impl PdfEditorApp {
                                 (h / w) as f32
                             })
                             .unwrap_or(1.414);
-                        let thumb_size = egui::vec2(thumb_w, (thumb_w * aspect).clamp(64.0, 190.0));
+                        let thumb_size =
+                            egui::vec2(thumb_w, (thumb_w * aspect).clamp(64.0, 190.0));
                         let (rect, resp) =
                             ui.allocate_exact_size(thumb_size, egui::Sense::click());
                         ui.painter()
@@ -1194,9 +1408,10 @@ impl PdfEditorApp {
             });
 
         if let Some(target_p) = clicked_page {
-            self.commit_active_draft_if_any();
-            self.current_page = target_p;
-            self.schedule_visible_page_jobs();
+            if self.commit_active_draft_if_any() {
+                self.current_page = target_p;
+                self.schedule_visible_page_jobs();
+            }
         }
     }
 
@@ -1225,7 +1440,6 @@ impl PdfEditorApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
             card_frame.show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    // Vector PDF document icon illustration
                     let (ico_rect, _) =
                         ui.allocate_exact_size(egui::vec2(54.0, 62.0), egui::Sense::hover());
                     let p = ui.painter();
@@ -1279,7 +1493,7 @@ impl PdfEditorApp {
                         .on_hover_text("选择本地 PDF 文件打开，或直接将 PDF 拖入窗口任意位置")
                         .clicked()
                     {
-                        self.trigger_open_file_dialog();
+                        self.request_open_document(PendingOpenRequest::PickFileDialog);
                     }
 
                     ui.add_space(10.0);
@@ -1291,12 +1505,8 @@ impl PdfEditorApp {
                             .on_hover_text("一键生成并打开带彩色卡片与分栏表格的中文矢量 PDF 示例")
                             .clicked()
                         {
-                            let bytes = generate_electronic_contract_sample(&mut self.catalog);
-                            let _ = self.open_pdf_bytes(
-                                "技术服务与软件定制合同（示例）.pdf".into(),
-                                None,
-                                bytes,
-                                None,
+                            self.request_open_document(
+                                PendingOpenRequest::BuiltinElectronicSample,
                             );
                         }
                         if ui
@@ -1304,13 +1514,7 @@ impl PdfEditorApp {
                             .on_hover_text("一键生成带纸纹噪点与签章横线的扫描件 PDF，测试纯本地 OCR 与背景修复")
                             .clicked()
                         {
-                            let bytes = generate_scanned_agreement_sample(&mut self.catalog);
-                            let _ = self.open_pdf_bytes(
-                                "房屋租赁补充协议（扫描示例）.pdf".into(),
-                                None,
-                                bytes,
-                                None,
-                            );
+                            self.request_open_document(PendingOpenRequest::BuiltinScannedSample);
                         }
                     });
 
@@ -1365,7 +1569,7 @@ impl PdfEditorApp {
         });
 
         if let Some(p) = open_recent_path {
-            let _ = self.open_pdf_from_disk(&p);
+            self.request_open_document(PendingOpenRequest::DiskPath(p));
         }
     }
 
@@ -1410,9 +1614,12 @@ impl PdfEditorApp {
                                 .clicked()
                             {
                                 if tool != ActiveTool::Edit {
-                                    self.commit_active_draft_if_any();
+                                    if self.commit_active_draft_if_any() {
+                                        self.active_tool = tool;
+                                    }
+                                } else {
+                                    self.active_tool = tool;
                                 }
-                                self.active_tool = tool;
                             }
                         }
 
@@ -1435,7 +1642,6 @@ impl PdfEditorApp {
                     });
                 });
 
-                // First-open dismissible onboarding hint
                 if !self.prefs.dismissed_first_open_hint {
                     ui.add_space(6.0);
                     egui::Frame::NONE
@@ -1461,7 +1667,7 @@ impl PdfEditorApp {
     }
 
     fn render_modals_and_drop_overlay(&mut self, ctx: &egui::Context) {
-        // 1. Drag-and-drop file handling anywhere in window
+        // 1. Drag-and-drop file handling anywhere in window (routed through unsaved-work guard — fixes B6!)
         let (hovered_files, dropped_files) = ctx.input(|i| {
             (
                 !i.raw.hovered_files.is_empty(),
@@ -1494,11 +1700,39 @@ impl PdfEditorApp {
             );
         }
         for f in dropped_files {
-            let _ = self.open_pdf_from_disk(f.path());
+            self.request_open_document(PendingOpenRequest::DiskPath(f.path().to_path_buf()));
             break;
         }
 
-        // 2. Password prompt modal for user-password encrypted PDFs
+        // 2. B6: Unsaved changes confirmation modal before opening/replacing document
+        if let Some(pending_open) = self.pending_open_modal.clone() {
+            egui::Window::new("打开新文档前是否保存修改")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "当前文档「{}」有未保存的修改，切换文档前是否保存？",
+                        self.document_title
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("保存并继续打开").clicked() {
+                            self.pending_open_modal = None;
+                            self.trigger_save(false, false, Some(pending_open.clone()), ctx);
+                        }
+                        if ui.button("不保存直接打开").clicked() {
+                            self.pending_open_modal = None;
+                            self.execute_open_request_now(pending_open);
+                        }
+                        if ui.button("取消").clicked() {
+                            self.pending_open_modal = None;
+                        }
+                    });
+                });
+        }
+
+        // 3. Password prompt modal for user-password encrypted PDFs
         let mut submit_pw: Option<(String, Option<PathBuf>, Vec<u8>, String)> = None;
         let mut cancel_pw = false;
         if let Some(pw_state) = &mut self.password_modal {
@@ -1545,7 +1779,7 @@ impl PdfEditorApp {
             let _ = self.open_pdf_bytes(name, path, bytes, Some(&pw));
         }
 
-        // 3. Digital signature overwrite confirmation modal
+        // 4. Digital signature overwrite confirmation modal
         if let Some(dest) = self.show_signature_confirm_modal.clone() {
             egui::Window::new("数字签名失效确认")
                 .collapsible(false)
@@ -1558,12 +1792,19 @@ impl PdfEditorApp {
                     ui.horizontal(|ui| {
                         if ui.button("另存为新文件…").clicked() {
                             self.show_signature_confirm_modal = None;
-                            self.trigger_save(true, false, ctx);
+                            self.trigger_save(true, false, None, ctx);
                         }
                         if ui.button("确认覆盖保存").clicked() {
                             self.show_signature_confirm_modal = None;
                             if let Some(sess) = self.session.clone() {
-                                self.spawn_background_save(sess, dest, false, false, ctx.clone());
+                                self.spawn_background_save(
+                                    sess,
+                                    dest,
+                                    false,
+                                    false,
+                                    None,
+                                    ctx.clone(),
+                                );
                             }
                         }
                         if ui.button("取消").clicked() {
@@ -1573,7 +1814,7 @@ impl PdfEditorApp {
                 });
         }
 
-        // 4. Unsaved changes / in-flight save close protection
+        // 5. Unsaved changes / in-flight save close protection
         if ctx.input(|i| i.viewport().close_requested()) {
             match self.evaluate_close_request(false) {
                 CloseDecision::AllowImmediateClose => {}
@@ -1602,7 +1843,7 @@ impl PdfEditorApp {
                     ui.horizontal(|ui| {
                         if ui.button("保存并关闭").clicked() {
                             self.show_close_modal = false;
-                            self.trigger_save(false, true, ctx);
+                            self.trigger_save(false, true, None, ctx);
                         }
                         if ui.button("不保存直接关闭").clicked() {
                             self.show_close_modal = false;
@@ -1627,20 +1868,20 @@ impl eframe::App for PdfEditorApp {
             self.tokens = apply_modern_theme(&ctx, ThemePreference::System);
         }
 
-        // Global window focus blur check: preserve uncommitted draft on Alt-Tab!
         if ctx.input(|i| !i.focused) {
             self.editor.on_window_focus_lost();
         }
 
-        // Global keyboard shortcuts
         let shortcuts = ctx.input(|i| {
             poll_global_shortcuts(i, self.editor.is_active(), self.editor.ime.is_composing())
         });
         for sc in shortcuts {
             match sc {
-                AppShortcut::OpenFile => self.trigger_open_file_dialog(),
-                AppShortcut::Save => self.trigger_save(false, false, &ctx),
-                AppShortcut::SaveAs => self.trigger_save(true, false, &ctx),
+                AppShortcut::OpenFile => {
+                    self.request_open_document(PendingOpenRequest::PickFileDialog);
+                }
+                AppShortcut::Save => self.trigger_save(false, false, None, &ctx),
+                AppShortcut::SaveAs => self.trigger_save(true, false, None, &ctx),
                 AppShortcut::Undo => self.perform_undo(),
                 AppShortcut::Redo => self.perform_redo(),
                 AppShortcut::ActualSizeZoom => {
@@ -1672,17 +1913,17 @@ impl eframe::App for PdfEditorApp {
                     let target_dpi = self.current_dpi_bucket(ppp);
                     let rev = self.session.as_ref().unwrap().current_revision();
 
-                    // Ensure current zoom DPI bucket is scheduled
-                    if !self
+                    if self
                         .page_textures
-                        .contains_key(&(self.current_page, rev, target_dpi))
+                        .get(&(self.current_page, rev, target_dpi))
+                        .is_none()
                     {
-                        if let (Some(sess), Some(sched)) = (&self.session, &self.scheduler) {
+                        if let Some(sess) = self.session.clone() {
                             if self
                                 .requested_page_renders
                                 .insert((self.current_page, rev, target_dpi))
                             {
-                                sched.enqueue(ScheduledJob {
+                                self.enqueue_scheduled_job(ScheduledJob {
                                     priority: JobPriority::P1VisiblePageRender,
                                     key: JobKey {
                                         doc_id: sess.doc_id,
@@ -1695,7 +1936,7 @@ impl eframe::App for PdfEditorApp {
                                         },
                                     },
                                     request: WorkerRequest::FullPageRender {
-                                        session: sess.clone(),
+                                        session: sess,
                                         dpi: target_dpi as f32 / 1000.0,
                                         original: false,
                                     },
@@ -1704,25 +1945,28 @@ impl eframe::App for PdfEditorApp {
                         }
                     }
 
-                    // Pick exact DPI texture or smooth progressive fallback texture from nearest DPI
-                    let base_tex = self
+                    let exact_base = self
                         .page_textures
                         .get(&(self.current_page, rev, target_dpi))
-                        .or_else(|| {
-                            self.page_textures
-                                .iter()
-                                .filter(|((p, r, _), _)| *p == self.current_page && *r == rev)
-                                .min_by_key(|((_, _, d), _)| d.abs_diff(target_dpi))
-                                .map(|(_, t)| t)
-                        })
-                        .or_else(|| self.thumbnail_textures.get(&(self.current_page, rev)));
+                        .cloned();
+                    let thumb_fallback = self
+                        .thumbnail_textures
+                        .get(&(self.current_page, rev))
+                        .cloned();
+                    let base_tex = exact_base.as_ref().or(thumb_fallback.as_ref());
 
                     let orig_tex = self.original_textures.get(&self.current_page);
-                    let clean_tex = self
-                        .clean_surface_tex
+                    let active_clean_tex = self
+                        .active_clean_surface
                         .as_ref()
                         .filter(|(_, r, _)| *r == rev)
                         .map(|(bid, _, t)| (*bid, t));
+                    let prewarmed_clean_tex = self
+                        .prewarmed_clean_surface
+                        .as_ref()
+                        .filter(|(_, r, _)| *r == rev)
+                        .map(|(bid, _, t)| (*bid, t));
+
                     let box_spec = self
                         .page_specs
                         .get(self.current_page as usize)
@@ -1747,7 +1991,8 @@ impl eframe::App for PdfEditorApp {
                             available_families: &self.available_families,
                             base_page_tex: base_tex,
                             original_page_tex: orig_tex,
-                            clean_surface_tex: clean_tex,
+                            active_clean_tex,
+                            prewarmed_clean_tex,
                             state: &mut self.canvas_state,
                             tokens: self.tokens,
                         };
@@ -1756,8 +2001,11 @@ impl eframe::App for PdfEditorApp {
 
                     for ev in canvas_events {
                         match ev {
-                            CanvasEvent::RequestCleanSurface(bid) => {
-                                self.request_clean_surface(bid, ppp);
+                            CanvasEvent::RequestCleanSurface {
+                                block_id,
+                                is_hover_prewarm,
+                            } => {
+                                self.request_clean_surface(block_id, is_hover_prewarm, ppp);
                             }
                             CanvasEvent::RevisionChanged => {
                                 self.on_revision_changed();
@@ -1786,7 +2034,11 @@ fn extract_all_page_specs(doc_opt: Option<&Document>, page_count: u32) -> Vec<Pa
     let mut out = Vec::with_capacity(page_count as usize);
     for p in 0..page_count {
         let spec = doc_opt
-            .and_then(|d| resolve_page_object_id(d, p).ok().map(|pid| extract_page_box_spec(d, pid)))
+            .and_then(|d| {
+                resolve_page_object_id(d, p)
+                    .ok()
+                    .map(|pid| extract_page_box_spec(d, pid))
+            })
             .unwrap_or(PageBoxSpec {
                 media_box: RectPt::new(0.0, 0.0, 595.0, 842.0),
                 crop_box: None,
@@ -1814,8 +2066,11 @@ fn bitmap_to_texture(
 mod tests {
     use super::*;
     use pdf_core::content::interpret_page;
-    use pdf_core::document::{BlockContent, ColorRgba, RichSpan, TextAlignment};
+    use pdf_core::document::{
+        BlockContent, EditCapability, EditableBlock, ScanRepairParams, SourceAnchor,
+    };
     use pdf_core::export::{materialize_revision, validate_pdf_bytes};
+    use pdf_core::geometry::ParagraphGeometry;
     use pdf_core::scan::{OcrBackend, TractPaddleOcr};
 
     #[test]
@@ -1866,7 +2121,6 @@ mod tests {
         app.open_pdf_bytes("sample.pdf".into(), None, pdf_bytes, None)
             .unwrap();
 
-        // Clean unopened/unedited revision -> immediate close allowed unless save in flight
         assert_eq!(
             app.evaluate_close_request(false),
             CloseDecision::AllowImmediateClose
@@ -1876,7 +2130,6 @@ mod tests {
             CloseDecision::WaitInflightSave
         );
 
-        // Uncommitted modified active draft -> must block close and prompt!
         let bid = app.session.as_ref().unwrap().blocks_on_page(0)[0].id;
         app.editor
             .begin_editing(app.session.as_ref().unwrap(), bid, &mut app.catalog);
@@ -1887,7 +2140,6 @@ mod tests {
             CloseDecision::PromptUnsavedChanges
         );
 
-        // Committed dirty revision -> must also block close and prompt!
         app.editor
             .commit_to_document(app.session.as_mut().unwrap());
         assert!(app.session.as_ref().unwrap().is_dirty());
@@ -1908,10 +2160,7 @@ mod tests {
             .unwrap();
         assert!(app.page_count >= 1);
         let blocks = app.session.as_ref().unwrap().blocks_on_page(0);
-        assert!(
-            !blocks.is_empty(),
-            "Electronic sample must expose editable native blocks"
-        );
+        assert!(!blocks.is_empty());
         let bid = blocks[0].id;
         app.editor
             .begin_editing(app.session.as_ref().unwrap(), bid, &mut app.catalog);
@@ -1930,7 +2179,7 @@ mod tests {
         let full_txt: String = ip.glyphs.iter().map(|g| g.unicode.as_str()).collect();
         assert!(full_txt.contains("修订后二十四个月"));
 
-        // 2. Scanned agreement sample -> open -> run offline pure-Rust OCR -> edit scan block -> materialize & validate
+        // 2. Scanned agreement sample -> open -> offline pure-Rust OCR -> B3 manual ScanRegion erase -> validate!
         let scan_bytes = crate::samples::generate_scanned_agreement_sample(&mut app.catalog);
         assert!(validate_pdf_bytes(&scan_bytes).is_ok());
         app.open_pdf_bytes("扫描协议示例.pdf".into(), None, scan_bytes.clone(), None)
@@ -1944,39 +2193,197 @@ mod tests {
             .join("models");
         let ocr = TractPaddleOcr::from_model_dir(&models_dir).unwrap();
         let bmp =
-            pdf_core::rendering::PageRenderer::render_full_page_pdf_bytes(&scan_bytes, 0, 180.0)
-                .unwrap();
+            PageRenderer::render_full_page_pdf_bytes(&scan_bytes, 0, 180.0).unwrap();
         let (ocr_boxes, _) = ocr.detect_and_recognize(&bmp.to_rgb_image()).unwrap();
-        assert!(
-            !ocr_boxes.is_empty(),
-            "Scanned sample must be recognizable by offline PP-OCRv4"
-        );
+        assert!(!ocr_boxes.is_empty());
 
-        // Insert/populate detected scan block and edit it
-        let scan_rect = pdf_core::geometry::RectPt::new(60.0, 120.0, 460.0, 165.0);
-        let geom = pdf_core::geometry::ParagraphGeometry::from_page_rect(scan_rect);
-        let content = BlockContent::Text {
-            spans: vec![RichSpan {
-                text: "扫描件原地修订条款已生效".to_string(),
-                font_family: "SimSun".to_string(),
-                font_size_pt: 14.0,
-                color: ColorRgba::rgb(35, 35, 40),
-                bold: false,
-                italic: false,
-            }],
-            line_height_factor: 1.3,
-            alignment: TextAlignment::Left,
-            auto_shrink: false,
+        // B3 verification: insert manual `ScanRegion` erase-only block over title (`64, 68..520, 105`) and verify ink erased!
+        let erase_rect = RectPt::new(60.0, 62.0, 530.0, 105.0);
+        let erase_geom = ParagraphGeometry::from_page_rect(erase_rect);
+        let region_blk = EditableBlock {
+            id: BlockId(0),
+            engine: BlockEngineKind::ScannedImage,
+            capability: EditCapability::ScanEditable,
+            source: SourceAnchor::ScanRegion {
+                page_index: 0,
+                original_bounds: erase_rect,
+                hidden_ocr_glyph_ids: Vec::new(),
+                ocr_confidence: 1.0,
+            },
+            original_content: BlockContent::Deleted,
+            original_geometry: erase_geom,
+            current: BlockContent::Deleted,
+            geometry: erase_geom,
+            scan_params: ScanRepairParams::default(),
+            z_order: 1,
+            dirty: true,
+            version: 1,
         };
-        let (_, scan_rev) = app.session.as_mut().unwrap().insert_new_block(
-            0,
-            pdf_core::document::BlockEngineKind::ScannedImage,
-            content,
-            geom,
-        );
+        let (_, scan_rev) = app
+            .session
+            .as_mut()
+            .unwrap()
+            .insert_scan_region_block(region_blk);
         let saved_scan =
             materialize_revision(app.session.as_ref().unwrap(), scan_rev, &mut app.catalog, None)
                 .unwrap();
         assert!(validate_pdf_bytes(&saved_scan).is_ok());
+
+        let erased_bmp = PageRenderer::render_full_page_pdf_bytes(&saved_scan, 0, 72.0).unwrap();
+        let mut dark_ink_pixels = 0usize;
+        for y in 66..98 {
+            for x in 68..320 {
+                let idx = ((y * erased_bmp.width + x) * 4) as usize;
+                if erased_bmp.pixels[idx] < 110 {
+                    dark_ink_pixels += 1;
+                }
+            }
+        }
+        assert_eq!(
+            dark_ink_pixels, 0,
+            "B3 failure: manual ScanRegion erase failed to repair dark title ink pixels!"
+        );
+    }
+
+    #[test]
+    fn test_codex_desktop_ux_invariants_style_dirty_ime_and_narrow_toolbar() {
+        let mut app = PdfEditorApp::new_headless();
+        let elec_bytes = crate::samples::generate_electronic_contract_sample(&mut app.catalog);
+        app.open_pdf_bytes("contract.pdf".into(), None, elec_bytes.clone(), None)
+            .unwrap();
+        let blocks: Vec<_> = app
+            .session
+            .as_ref()
+            .unwrap()
+            .blocks_on_page(0)
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        let bid_a = blocks[0];
+        let bid_b = blocks[1];
+
+        // 1. B6: Changing ONLY paragraph style (Bold) marks unsaved AND blocks unconfirmed document replacement!
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_a, &mut app.catalog);
+        app.editor.apply_toolbar_action(
+            crate::floating_toolbar::ToolbarAction::ToggleBold,
+            app.session.as_mut().unwrap(),
+            &mut app.catalog,
+        );
+        assert!(
+            app.has_unsaved_changes(),
+            "B6 failure: formatting-only change in active draft was not detected as unsaved!"
+        );
+        let disp = app.request_open_document(PendingOpenRequest::MemoryBytes {
+            display_name: "other.pdf".into(),
+            path: None,
+            bytes: elec_bytes,
+        });
+        assert_eq!(disp, OpenDisposition::DeferredPendingUnsavedConfirmation);
+        assert_eq!(app.document_title, "contract.pdf");
+        app.pending_open_modal = None;
+        app.editor.cancel_draft();
+
+        // 2. B7: Hover prewarm completion for block B NEVER evicts pinned active clean surface for block A!
+        let ctx = egui::Context::default();
+        let rev0 = app.session.as_ref().unwrap().current_revision();
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_a, &mut app.catalog);
+        let dummy_img = egui::ColorImage::filled([8, 8], egui::Color32::WHITE);
+        let tex_a = ctx.load_texture("a", dummy_img.clone(), egui::TextureOptions::LINEAR);
+        let tex_b = ctx.load_texture("b", dummy_img, egui::TextureOptions::LINEAR);
+        app.store_clean_surface_texture(bid_a, rev0, tex_a);
+        assert!(app.editor.should_paint_replacement_glyphs());
+        assert!(app.has_pinned_clean_surface_for_active_block());
+
+        app.store_clean_surface_texture(bid_b, rev0, tex_b);
+        assert!(
+            app.has_pinned_clean_surface_for_active_block(),
+            "B7 failure: hover prewarm for block B evicted active clean surface for block A!"
+        );
+        app.editor.cancel_draft();
+
+        // 3. M7: Provisional blank-page insert left empty and cancelled MUST NOT undo prior committed edit on block B!
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_b, &mut app.catalog);
+        app.editor
+            .handle_text_insert("【保留修改B】", 1.0, &mut app.catalog);
+        let rev1 = app
+            .editor
+            .commit_to_document(app.session.as_mut().unwrap())
+            .unwrap();
+        assert_eq!(rev1, RevisionId(1));
+
+        app.editor.begin_provisional_insert(
+            0,
+            RectPt::new(80.0, 500.0, 260.0, 530.0),
+            &mut app.catalog,
+        );
+        assert_eq!(
+            app.editor.click_empty_canvas(app.session.as_mut().unwrap()),
+            None
+        );
+        assert_eq!(
+            app.session.as_ref().unwrap().current_revision(),
+            RevisionId(1),
+            "M7 failure: empty provisional insert undid unrelated block B edit!"
+        );
+        assert!(app
+            .session
+            .as_ref()
+            .unwrap()
+            .block(bid_b)
+            .unwrap()
+            .current
+            .plain_text()
+            .contains("【保留修改B】"));
+
+        // 4. M6 + M8 + N2: Protected active block survives OCR population, Ctrl+Enter during IME doesn't leak raw Pinyin, multiline paste keeps `\n`!
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_a, &mut app.catalog);
+        app.session
+            .as_mut()
+            .unwrap()
+            .populate_detected_scan_blocks(0, Vec::new(), app.editor.active_block);
+        app.editor
+            .handle_paste_text("第一行粘贴\r\n第二行粘贴", &mut app.catalog);
+        assert!(
+            app.editor.draft_plain_text().contains("第一行粘贴\n第二行粘贴"),
+            "N2 failure: multiline paste stripped newline!"
+        );
+
+        app.editor.handle_ime_event(
+            &egui::ImeEvent::Preedit {
+                text: "zhongguo".to_string(),
+                active_range_chars: Some(0..8),
+            },
+            &mut app.catalog,
+        );
+        let ctrl = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app.editor.handle_key_press(
+                egui::Key::Enter,
+                ctrl,
+                app.session.as_mut().unwrap(),
+                &mut app.catalog,
+            ),
+            None
+        );
+        assert!(!app.editor.draft_plain_text().contains("zhongguo"));
+        app.editor.cancel_draft();
+
+        // 5. N3: Narrow viewport clamping on FloatingToolbarAnchor
+        let narrow_vp = egui::Rect::from_min_max(egui::pos2(0.0, 48.0), egui::pos2(420.0, 700.0));
+        let frame = egui::Rect::from_min_max(egui::pos2(40.0, 180.0), egui::pos2(360.0, 220.0));
+        let anchor = crate::floating_toolbar::FloatingToolbarAnchor::compute_initial(
+            frame,
+            narrow_vp,
+            egui::vec2(620.0, 42.0),
+        );
+        assert!(anchor.rect.max.x <= narrow_vp.max.x - 4.0);
     }
 }

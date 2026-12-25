@@ -67,9 +67,21 @@ impl CaretNavigator {
     }
 
     pub fn caret_for_byte(layout: &ParagraphLayout, byte_offset: usize) -> CaretStop {
+        Self::caret_for_byte_with_affinity(layout, byte_offset, CaretAffinity::Trailing)
+    }
+
+    pub fn caret_for_byte_with_affinity(
+        layout: &ParagraphLayout,
+        byte_offset: usize,
+        affinity: CaretAffinity,
+    ) -> CaretStop {
         let target = Self::snap_to_grapheme_boundary(&layout.plain_text, byte_offset);
-        if let Some(exact) = layout.carets.iter().find(|c| c.byte_index == target) {
-            return *exact;
+        let exact = match affinity {
+            CaretAffinity::Leading => layout.carets.iter().find(|c| c.byte_index == target),
+            CaretAffinity::Trailing => layout.carets.iter().rfind(|c| c.byte_index == target),
+        };
+        if let Some(hit) = exact {
+            return *hit;
         }
         layout
             .carets

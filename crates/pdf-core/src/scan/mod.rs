@@ -6,7 +6,8 @@ pub mod mask;
 pub mod recognition;
 
 pub use composite::{
-    composite_scan_edits_onto_page, rasterize_layout_to_rgba, EffectiveScanResolution,
+    clamp_paragraph_raster_dpi, composite_scan_edits_onto_page, rasterize_layout_to_rgba,
+    EffectiveScanResolution,
 };
 pub use inference::{OcrBackend, OcrBoxResult, OcrPageTimings, TractPaddleOcr};
 pub use inpaint::{inpaint_telea_patch, InpaintedPatch};

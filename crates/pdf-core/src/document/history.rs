@@ -1,15 +1,17 @@
+use std::sync::Arc;
+
 use super::revision::{RevisionId, RevisionSnapshot};
 
 #[derive(Debug, Clone)]
 pub struct RevisionHistory {
-    snapshots: Vec<RevisionSnapshot>,
+    snapshots: Vec<Arc<RevisionSnapshot>>,
     cursor: usize,
 }
 
 impl RevisionHistory {
     pub fn new(initial: RevisionSnapshot) -> Self {
         Self {
-            snapshots: vec![initial],
+            snapshots: vec![Arc::new(initial)],
             cursor: 0,
         }
     }
@@ -19,11 +21,16 @@ impl RevisionHistory {
     }
 
     pub fn snapshot(&self, rev: RevisionId) -> Option<&RevisionSnapshot> {
-        self.snapshots.iter().find(|s| s.revision == rev)
+        self.snapshots
+            .iter()
+            .find(|s| s.revision == rev)
+            .map(|s| s.as_ref())
     }
 
-    pub fn snapshots_mut(&mut self) -> &mut [RevisionSnapshot] {
-        &mut self.snapshots
+    pub fn for_each_snapshot_mut(&mut self, mut f: impl FnMut(&mut RevisionSnapshot)) {
+        for arc_snap in &mut self.snapshots {
+            f(Arc::make_mut(arc_snap));
+        }
     }
 
     pub fn current_id(&self) -> RevisionId {
@@ -40,7 +47,7 @@ impl RevisionHistory {
 
     pub fn push(&mut self, snapshot: RevisionSnapshot) {
         self.snapshots.truncate(self.cursor + 1);
-        self.snapshots.push(snapshot);
+        self.snapshots.push(Arc::new(snapshot));
         self.cursor += 1;
     }
 

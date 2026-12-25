@@ -157,7 +157,7 @@ impl DocumentSession {
             blk.dirty = false;
             assigned.push(blk);
         }
-        for snap in self.history.snapshots_mut() {
+        self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.retain(|_, existing| {
                 let is_replaceable_pure_ocr = existing.source.page_index() == page_index
                     && existing.engine == BlockEngineKind::ScannedImage
@@ -175,7 +175,7 @@ impl DocumentSession {
             for blk in &assigned {
                 snap.blocks.insert(blk.id, blk.clone());
             }
-        }
+        });
     }
 
     /// Commits an edit to `id`. Returns `Some(new_revision)` if state materially changed,
@@ -225,6 +225,15 @@ impl DocumentSession {
         self.commit_block_edit(id, BlockContent::Deleted, geom, None)
     }
 
+    pub fn delete_block_with_scan_params(
+        &mut self,
+        id: BlockId,
+        scan_params: Option<ScanRepairParams>,
+    ) -> Option<RevisionId> {
+        let geom = self.block(id)?.geometry;
+        self.commit_block_edit(id, BlockContent::Deleted, geom, scan_params)
+    }
+
     /// Registers a newly recognized manual OCR `ScanRegion` block in an unedited (`dirty = false`) state
     /// without pushing a revision or erasing background pixels until the user actually edits or deletes it (fixes R2-B5).
     pub fn register_unedited_scan_region_block(&mut self, mut block: EditableBlock) -> BlockId {
@@ -238,9 +247,9 @@ impl DocumentSession {
         block.version = 0;
         block.original_content = block.current.clone();
         block.original_geometry = block.geometry;
-        for snap in self.history.snapshots_mut() {
+        self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.insert(id, block.clone());
-        }
+        });
         id
     }
 

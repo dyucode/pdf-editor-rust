@@ -40,6 +40,38 @@ impl EffectiveScanResolution {
     }
 }
 
+pub const MAX_PARAGRAPH_TEXTURE_SIDE: u32 = 4096;
+pub const MAX_PARAGRAPH_PIXELS: usize = 4 * 1024 * 1024; // 16 MiB RGBA max
+
+/// Computes a safe paragraph rasterization DPI guaranteed to keep both axes `<= max_side`
+/// and total RGBA pixels `<= MAX_PARAGRAPH_PIXELS` (fixes B4).
+pub fn clamp_paragraph_raster_dpi(layout: &ParagraphLayout, desired_dpi: f64, max_side: u32) -> f64 {
+    let side_cap = max_side.clamp(256, MAX_PARAGRAPH_TEXTURE_SIDE) as f64 - 8.0;
+    let req_w = layout
+        .lines
+        .iter()
+        .map(|l| l.width_pt)
+        .fold(layout.bounds_local.width(), f64::max)
+        .max(1.0);
+    let req_h = layout
+        .overflow
+        .map(|o| o.required_height_pt)
+        .unwrap_or_else(|| layout.bounds_local.height())
+        .max(layout.bounds_local.height())
+        .max(1.0);
+    let max_scale_w = side_cap / req_w;
+    let max_scale_h = side_cap / req_h;
+    let max_scale_area =
+        ((MAX_PARAGRAPH_PIXELS as f64 * 0.96) / ((req_w + 12.0) * (req_h + 12.0))).sqrt();
+    let desired_scale = (desired_dpi / 72.0).max(0.1);
+    let safe_scale = desired_scale
+        .min(max_scale_w)
+        .min(max_scale_h)
+        .min(max_scale_area)
+        .max(0.02);
+    safe_scale * 72.0
+}
+
 pub fn rasterize_layout_to_rgba(
     catalog: &mut FontCatalog,
     layout: &ParagraphLayout,
@@ -47,19 +79,28 @@ pub fn rasterize_layout_to_rgba(
     scan_realism: f32,
     grain_seed: u64,
 ) -> RgbaImage {
-    let scale = (dpi / 72.0).max(0.5);
+    let safe_dpi = clamp_paragraph_raster_dpi(layout, dpi, MAX_PARAGRAPH_TEXTURE_SIDE);
+    let scale = (safe_dpi / 72.0).max(0.02);
+    let req_w = layout
+        .lines
+        .iter()
+        .map(|l| l.width_pt)
+        .fold(layout.bounds_local.width(), f64::max)
+        .max(1.0);
     let req_h = layout
         .overflow
         .map(|o| o.required_height_pt)
         .unwrap_or_else(|| layout.bounds_local.height())
-        .max(layout.bounds_local.height());
-    let px_w = ((layout.bounds_local.width() * scale).ceil() as u32 + 8).max(8);
-    let px_h = ((req_h * scale).ceil() as u32 + 8).max(8);
+        .max(layout.bounds_local.height())
+        .max(1.0);
+    let px_w = ((req_w * scale).ceil() as u32 + 8).clamp(8, MAX_PARAGRAPH_TEXTURE_SIDE);
+    let px_h = ((req_h * scale).ceil() as u32 + 8).clamp(8, MAX_PARAGRAPH_TEXTURE_SIDE);
+    let buf_len = (px_w as usize).saturating_mul(px_h as usize);
 
-    let mut r_buf = vec![0.0f32; (px_w * px_h) as usize];
-    let mut g_buf = vec![0.0f32; (px_w * px_h) as usize];
-    let mut b_buf = vec![0.0f32; (px_w * px_h) as usize];
-    let mut a_buf = vec![0.0f32; (px_w * px_h) as usize];
+    let mut r_buf = vec![0.0f32; buf_len];
+    let mut g_buf = vec![0.0f32; buf_len];
+    let mut b_buf = vec![0.0f32; buf_len];
+    let mut a_buf = vec![0.0f32; buf_len];
 
     let mut swash = SwashCache::new();
 
@@ -287,20 +328,29 @@ pub fn render_scan_edits_preview_from_source(
             blk.scan_params.scan_realism,
             blk.scan_params.grain_seed ^ blk.id.0,
         );
-        let page_rect = blk.geometry.page_bounds();
+        let page_rect = painted_scan_block_page_bounds(blk, Some(layout));
         if page_rect.intersection(&page_domain).is_none() {
             continue;
         }
-        let ox = (page_rect.x0 * sx).round().max(0.0) as u32;
-        let oy = (page_rect.y0 * sy).round().max(0.0) as u32;
+        // Signed destination origin so partially off-page boxes clip cleanly instead of shifting inward!
+        let ox_i = (page_rect.x0 * sx).round() as i64;
+        let oy_i = (page_rect.y0 * sy).round() as i64;
 
         for y in 0..rgba.height() {
-            let py = oy + y;
+            let py_i = oy_i + y as i64;
+            if py_i < 0 {
+                continue;
+            }
+            let py = py_i as u32;
             if py >= ih {
                 break;
             }
             for x in 0..rgba.width() {
-                let px = ox + x;
+                let px_i = ox_i + x as i64;
+                if px_i < 0 {
+                    continue;
+                }
+                let px = px_i as u32;
                 if px >= iw {
                     break;
                 }
@@ -318,6 +368,34 @@ pub fn render_scan_edits_preview_from_source(
     }
 
     working
+}
+
+/// Authoritative page-space painted bounds of a scan block including any multiline overflow (fixes B2).
+fn painted_scan_block_page_bounds(
+    blk: &EditableBlock,
+    layout_opt: Option<&ParagraphLayout>,
+) -> RectPt {
+    let base = blk.geometry.page_bounds();
+    let Some(lay) = layout_opt else {
+        return base;
+    };
+    let req_w = lay
+        .lines
+        .iter()
+        .map(|l| l.width_pt)
+        .fold(lay.bounds_local.width(), f64::max);
+    let req_h = lay
+        .overflow
+        .map(|o| o.required_height_pt)
+        .unwrap_or_else(|| lay.bounds_local.height())
+        .max(lay.bounds_local.height());
+    let orig = blk.geometry.local_bounds;
+    let (p0x, p0y) = blk.geometry.local_to_page.apply(orig.x0, orig.y0);
+    let (p1x, p1y) = blk
+        .geometry
+        .local_to_page
+        .apply(orig.x0 + req_w, orig.y0 + req_h);
+    base.union(&RectPt::new(p0x, p0y, p1x, p1y))
 }
 
 /// Selects `/DeviceRGB` whenever any pixel in `sub` has adjacent-channel difference `> 2`
@@ -404,11 +482,12 @@ pub fn composite_scan_edits_onto_page(
         catalog,
     );
 
-    // 2. Partition edited scan blocks into tight, non-origin-polluted connected patch rectangles (fixes B5 & R2-M7!)
+    // 2. Partition edited scan blocks into tight, non-origin-polluted connected patch rectangles
+    // using authoritative painted overflow bounds so overflowing lines are NEVER cropped (fixes B5, R2-M7 & B2!)
     let page_domain = RectPt::new(0.0, 0.0, page_w_pt.max(1.0), page_h_pt.max(1.0));
     let mut patch_clusters: Vec<RectPt> = Vec::new();
-    for (blk, _) in blocks_in_z_order {
-        let mut r = blk.geometry.page_bounds();
+    for (blk, lay_opt) in blocks_in_z_order {
+        let mut r = painted_scan_block_page_bounds(blk, *lay_opt);
         if let SourceAnchor::ScanRegion {
             original_bounds, ..
         }

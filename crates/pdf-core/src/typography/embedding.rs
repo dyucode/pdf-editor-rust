@@ -306,8 +306,13 @@ pub fn embed_shaped_paragraph(
         .collect();
 
     let user_unit = viewport.spec.user_unit.max(1e-6);
-    let mut ops: Vec<Operation> = Vec::with_capacity(layout.glyphs.len() * 4 + 8);
+    let mut ops: Vec<Operation> = Vec::with_capacity(layout.glyphs.len() * 4 + 12);
     ops.push(Operation::new("BT", vec![]));
+    // M11: Explicitly normalize inherited PDF text-state parameters (`Tz`, `Ts`, `Tc`, `Tw`)!
+    ops.push(Operation::new("Tz", vec![100.into()]));
+    ops.push(Operation::new("Ts", vec![0.into()]));
+    ops.push(Operation::new("Tc", vec![0.into()]));
+    ops.push(Operation::new("Tw", vec![0.into()]));
 
     let mut cur_font_key: Option<FontFaceKey> = None;
     let mut cur_size_raw: f64 = -1.0;

@@ -1,6 +1,6 @@
 use eframe::egui;
 use pdf_core::document::{
-    BlockEngineKind, BlockId, DocumentSession, EditCapability,
+    BlockEngineKind, BlockId, DocumentSession, EditCapability, ScanRepairParams,
 };
 use pdf_core::geometry::{PageBoxSpec, PagePoint, ParagraphGeometry, RectPt};
 use pdf_core::typography::FontCatalog;
@@ -42,6 +42,10 @@ pub enum CanvasEvent {
         block_id: BlockId,
         is_hover_prewarm: bool,
     },
+    RequestCleanSurfaceWithScanParams {
+        block_id: BlockId,
+        params: ScanRepairParams,
+    },
     RevisionChanged,
     RequestRegionRepair {
         page_rect: RectPt,
@@ -55,6 +59,7 @@ pub struct CanvasRenderContext<'a> {
     pub page_index: u32,
     pub page_box_spec: PageBoxSpec,
     pub active_tool: ActiveTool,
+    pub input_blocked: bool,
     pub viewport: &'a mut ViewportState,
     pub editor: &'a mut ParagraphEditingSession,
     pub catalog: &'a mut FontCatalog,
@@ -100,14 +105,28 @@ pub fn render_document_canvas(
             .fit_page_in_canvas(canvas_rect.size(), pw_pt, ph_pt);
     }
 
+    // M5: Immediately clear stale toolbar anchor when editor is inactive & clear drag flags on pointer release!
+    if !c.editor.is_active() {
+        c.state.toolbar_anchor = None;
+    }
+    if c.input_blocked || !ui.input(|i| i.pointer.primary_down()) {
+        if c.state.resize_drag.take().is_some() && c.editor.is_active() {
+            c.editor.phase = EditorSessionPhase::Editing;
+        }
+        c.state.text_drag_selecting = false;
+        c.state.canvas_pan_dragging = false;
+        c.state.pan_drag_distance_px = 0.0;
+    }
+
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let press_origin = ui.input(|i| i.pointer.press_origin()).or(pointer_pos);
     let pointer_delta = ui.input(|i| i.pointer.delta());
-    if pointer_delta.length_sq() > 0.25 {
+    if !c.input_blocked && pointer_delta.length_sq() > 0.25 {
         c.editor.on_pointer_moved();
     }
 
     // 1. Pan & Cursor-Anchored Zoom on Canvas
-    if resp.hovered() {
+    if !c.input_blocked && resp.hovered() {
         let (scroll_delta, zoom_delta, modifiers, space_down, middle_down) = ui.input(|i| {
             (
                 i.smooth_scroll_delta,
@@ -170,13 +189,19 @@ pub fn render_document_canvas(
     // 2. B7: Resolve hover, resize, clicks & active-block transitions BEFORE selecting Layer 1 vs Layer 2
     // so clicking a pre-warmed block swaps Layer 2 and Layer 3 atomically on Frame 0!
     c.state.hovered_block = None;
-    if !c.viewport.comparing_original && !is_panning_mode && c.active_tool == ActiveTool::Edit {
-        if let Some(pos) = pointer_pos {
-            let pt = ViewportState::screen_pos_to_page(&xform, pos);
-            for blk in c.session.blocks_on_page(c.page_index).into_iter().rev() {
-                if blk.geometry.page_bounds().expand(2.5).contains(pt) {
-                    c.state.hovered_block = Some(blk.id);
-                    break;
+    if !c.input_blocked
+        && !c.viewport.comparing_original
+        && !is_panning_mode
+        && c.active_tool == ActiveTool::Edit
+    {
+        if resp.hovered() {
+            if let Some(pos) = pointer_pos {
+                let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                for blk in c.session.blocks_on_page(c.page_index).into_iter().rev() {
+                    if blk.geometry.page_bounds().expand(2.5).contains(pt) {
+                        c.state.hovered_block = Some(blk.id);
+                        break;
+                    }
                 }
             }
         }
@@ -187,16 +212,24 @@ pub fn render_document_canvas(
                 ViewportState::page_rect_to_screen(&xform, c.editor.draft_geometry.page_bounds());
             let handles = compute_adaptive_handles(cur_frame_scr, c.editor.actively_typing);
 
-            if let Some(pos) = pointer_pos {
-                if let Some(hit_h) = handles.iter().find(|h| h.hit_rect.contains(pos)) {
-                    ui.ctx().set_cursor_icon(hit_h.kind.cursor_icon());
-                    pointer_captured_by_handle = true;
-                    if resp.drag_started_by(egui::PointerButton::Primary) {
+            if resp.hovered() {
+                if let Some(pos) = pointer_pos {
+                    if let Some(hit_h) = handles.iter().find(|h| h.hit_rect.contains(pos)) {
+                        ui.ctx().set_cursor_icon(hit_h.kind.cursor_icon());
+                        pointer_captured_by_handle = true;
+                    }
+                }
+            }
+            // M4: Classify resize gesture strictly from `press_origin` so fast drags never miss small handles!
+            if c.state.resize_drag.is_none() && resp.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(origin) = press_origin {
+                    if let Some(hit_h) = handles.iter().find(|h| h.hit_rect.contains(origin)) {
+                        pointer_captured_by_handle = true;
                         c.editor.record_external_geometry_checkpoint();
                         c.editor.phase = EditorSessionPhase::Resizing;
                         c.state.resize_drag = Some(ActiveResizeDrag {
                             handle: hit_h.kind,
-                            start_pointer_page: ViewportState::screen_pos_to_page(&xform, pos),
+                            start_pointer_page: ViewportState::screen_pos_to_page(&xform, origin),
                             start_rect_page: c.editor.draft_geometry.page_bounds(),
                         });
                     }
@@ -250,14 +283,24 @@ pub fn render_document_canvas(
             }
         }
 
-        let pointer_in_toolbar = pointer_pos.is_some_and(|pos| {
-            c.state
-                .toolbar_anchor
-                .is_some_and(|a| a.rect.expand(8.0).contains(pos))
-        });
+        let pointer_in_toolbar = c.editor.is_active()
+            && pointer_pos.is_some_and(|pos| {
+                c.state
+                    .toolbar_anchor
+                    .is_some_and(|a| a.rect.expand(8.0).contains(pos))
+            });
 
         if !pointer_captured_by_handle && !pointer_in_toolbar {
-            let inside_active_editor = pointer_pos.is_some_and(|pos| {
+            let inside_active_editor_now = pointer_pos.is_some_and(|pos| {
+                c.editor.is_active()
+                    && c.editor.page_index == c.page_index
+                    && c.editor
+                        .draft_geometry
+                        .page_bounds()
+                        .expand(4.0)
+                        .contains(ViewportState::screen_pos_to_page(&xform, pos))
+            });
+            let inside_active_editor_at_press = press_origin.is_some_and(|pos| {
                 c.editor.is_active()
                     && c.editor.page_index == c.page_index
                     && c.editor
@@ -268,9 +311,9 @@ pub fn render_document_canvas(
             });
 
             if resp.drag_started_by(egui::PointerButton::Primary) {
-                if inside_active_editor {
-                    if let Some(pos) = pointer_pos {
-                        let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                if inside_active_editor_at_press {
+                    if let Some(origin) = press_origin {
+                        let pt = ViewportState::screen_pos_to_page(&xform, origin);
                         let shift = ui.input(|i| i.modifiers.shift);
                         c.editor.place_caret_from_page_point(pt, shift);
                         c.state.text_drag_selecting = true;
@@ -278,8 +321,6 @@ pub fn render_document_canvas(
                         c.state.pan_drag_distance_px = 0.0;
                     }
                 } else {
-                    // Direct drag-to-pan anywhere on the document or canvas backdrop when not
-                    // drag-selecting inside an active text box!
                     c.state.canvas_pan_dragging = true;
                     c.state.text_drag_selecting = false;
                     c.state.pan_drag_distance_px = 0.0;
@@ -308,7 +349,7 @@ pub fn render_document_canvas(
             } else if resp.double_clicked() && !finished_pan_drag {
                 if let Some(pos) = pointer_pos {
                     let pt = ViewportState::screen_pos_to_page(&xform, pos);
-                    if inside_active_editor {
+                    if inside_active_editor_now {
                         c.editor.select_word_at_caret();
                     } else if c.state.hovered_block.is_none()
                         && RectPt::new(0.0, 0.0, pw_pt, ph_pt).contains(pt)
@@ -346,7 +387,7 @@ pub fn render_document_canvas(
                     let pt = ViewportState::screen_pos_to_page(&xform, pos);
                     let shift = ui.input(|i| i.modifiers.shift);
 
-                    if inside_active_editor {
+                    if inside_active_editor_now {
                         c.editor.place_caret_from_page_point(pt, shift);
                     } else if let Some(target_id) = c.state.hovered_block {
                         let cap = c.session.block(target_id).map(|b| b.capability);
@@ -450,8 +491,16 @@ pub fn render_document_canvas(
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     let mut painted_clean_surface = false;
     if c.viewport.comparing_original {
-        if let Some(orig_tex) = c.original_page_tex.or(c.base_page_tex) {
+        if let Some(orig_tex) = c.original_page_tex {
             painter.image(orig_tex.id(), page_screen_rect, uv, egui::Color32::WHITE);
+        } else if let Some(base_tex) = c.base_page_tex {
+            // M3: Dim current page while original render is in flight — never mislabel edited pixels as original!
+            painter.image(
+                base_tex.id(),
+                page_screen_rect,
+                uv,
+                egui::Color32::from_gray(225),
+            );
         }
     } else {
         if c.editor.should_paint_replacement_glyphs() {
@@ -477,9 +526,14 @@ pub fn render_document_canvas(
     );
 
     if c.viewport.comparing_original {
+        let badge_label = if c.original_page_tex.is_some() {
+            "原稿对比中（未丢失草稿）"
+        } else {
+            "⟳ 正在加载原始未修改页面…"
+        };
         let badge_rect = egui::Rect::from_min_size(
-            egui::pos2(canvas_rect.max.x - 216.0, canvas_rect.min.y + 16.0),
-            egui::vec2(196.0, 32.0),
+            egui::pos2(canvas_rect.max.x - 224.0, canvas_rect.min.y + 16.0),
+            egui::vec2(204.0, 32.0),
         );
         painter.rect_filled(
             badge_rect,
@@ -495,7 +549,7 @@ pub fn render_document_canvas(
         painter.text(
             badge_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "👁 原稿对比中（未丢失草稿）",
+            badge_label,
             egui::FontId::new(12.5, egui::FontFamily::Proportional),
             c.tokens.scan_accent,
         );
@@ -517,19 +571,23 @@ pub fn render_document_canvas(
 
     // 4. `框选修复` (Marquee Region OCR / Background Erasure)
     if c.active_tool == ActiveTool::RegionRepair {
-        if resp.hovered() {
+        if !c.input_blocked && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(pos) = pointer_pos {
+        if !c.input_blocked && resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(origin) = press_origin {
                 if c.editor.is_active() && !c.editor.ime.is_composing() {
                     if c.editor.commit_to_document(c.session).is_some() {
                         events.push(CanvasEvent::RevisionChanged);
                     }
                 }
-                let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                let pt = ViewportState::screen_pos_to_page(&xform, origin);
                 c.state.marquee_start_page = Some(pt);
-                c.state.marquee_current_page = Some(pt);
+                c.state.marquee_current_page = Some(
+                    pointer_pos
+                        .map(|p| ViewportState::screen_pos_to_page(&xform, p))
+                        .unwrap_or(pt),
+                );
             }
         }
         if resp.dragged_by(egui::PointerButton::Primary) {
@@ -644,8 +702,12 @@ pub fn render_document_canvas(
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    // 6. Process Keyboard & Chinese IME Events for Active `ParagraphEditingSession`
-    if c.editor.is_active() && c.editor.page_index == c.page_index {
+    // 6. Process Keyboard & Chinese IME Events ONLY when no blocking modal, popup menu, or toolbar widget owns keyboard input (fixes B1 & M6!)
+    let external_widget_owns_keys = c.input_blocked
+        || ui.ctx().egui_wants_keyboard_input()
+        || egui::Popup::is_any_open(ui.ctx())
+        || c.editor.phase == EditorSessionPhase::ToolbarInteraction;
+    if !external_widget_owns_keys && c.editor.is_active() && c.editor.page_index == c.page_index {
         let (raw_events, now_sec) = ui.input(|i| (i.events.clone(), i.time));
         for ev in &raw_events {
             match ev {
@@ -821,6 +883,7 @@ pub fn render_document_canvas(
             if let Some(ov_act) = render_overflow_action_bar(
                 ui.ctx(),
                 frame_screen,
+                canvas_rect,
                 ov,
                 has_collision_below,
                 c.tokens,
@@ -830,12 +893,22 @@ pub fn render_document_canvas(
         }
 
         for act in tb_actions {
+            let new_scan_params = match &act {
+                crate::floating_toolbar::ToolbarAction::UpdateScanParams(p) => Some(*p),
+                _ => None,
+            };
             if c.editor
                 .apply_toolbar_action(act, c.session, c.catalog)
                 .is_some()
             {
                 events.push(CanvasEvent::RevisionChanged);
                 c.state.toolbar_anchor = None;
+            } else if let (Some(params), Some(bid)) = (new_scan_params, c.editor.active_block) {
+                // M2: Regenerate live repaired background whenever scan repair settings change!
+                events.push(CanvasEvent::RequestCleanSurfaceWithScanParams {
+                    block_id: bid,
+                    params,
+                });
             }
         }
     }

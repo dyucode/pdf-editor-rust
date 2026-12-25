@@ -429,11 +429,12 @@ impl<'a> InterpreterCtx<'a> {
         for (raw_code, code_num, raw_unicode) in decoded {
             let code_len = raw_code.len();
             let (w0, glyph_width_exact) = font.glyph_width_thousandths(code_num, &raw_unicode);
-            let unicode = if let Some(Some(slot)) = self.actual_text_stack.last_mut() {
-                slot.take().unwrap_or_default()
-            } else {
-                raw_unicode
-            };
+            let (unicode, unicode_verified) =
+                if let Some(Some(slot)) = self.actual_text_stack.last_mut() {
+                    (slot.take().unwrap_or_default(), true)
+                } else {
+                    (raw_unicode, font.has_verified_unicode_for_code(code_num))
+                };
             let is_space = raw_code.as_slice() == b" ";
             let tx = ((w0 / 1000.0) * gs.text.font_size
                 + gs.text.char_space
@@ -488,6 +489,7 @@ impl<'a> InterpreterCtx<'a> {
                 stream_ctm: gs.ctm,
                 advance_text_space: tx,
                 has_authoritative_advance: glyph_width_exact,
+                has_verified_unicode: unicode_verified,
                 page_quad,
                 draw_sequence: seq,
             });

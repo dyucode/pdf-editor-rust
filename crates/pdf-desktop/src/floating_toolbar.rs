@@ -399,7 +399,7 @@ pub fn render_floating_toolbar(
 
                         if ui
                             .button("智能擦除")
-                            .on_hover_text("仅修复底纹纸纹并擦除原区域文字，不写入新文字")
+                            .on_hover_text("视觉修复底纹纸纹并覆盖擦除原区域文字（用于版面清理，不替代机密信息的底层永久脱敏）")
                             .clicked()
                         {
                             interacting = true;
@@ -450,12 +450,25 @@ pub fn render_floating_toolbar(
 pub fn render_overflow_action_bar(
     ctx: &egui::Context,
     frame_screen_rect: egui::Rect,
+    viewport_rect: egui::Rect,
     overflow: OverflowInfo,
     has_collision_below: bool,
     tokens: ThemeTokens,
 ) -> Option<ToolbarAction> {
     let mut chosen = None;
-    let pos = egui::pos2(frame_screen_rect.min.x, frame_screen_rect.max.y + 6.0);
+    let est_w = 460.0f32.min((viewport_rect.width() - 16.0).max(160.0));
+    let est_h = 38.0f32;
+    let x = frame_screen_rect
+        .min
+        .x
+        .clamp(viewport_rect.min.x + 8.0, (viewport_rect.max.x - est_w - 8.0).max(viewport_rect.min.x + 8.0));
+    let below_y = frame_screen_rect.max.y + 6.0;
+    let y = if below_y + est_h <= viewport_rect.max.y - 6.0 {
+        below_y
+    } else {
+        (frame_screen_rect.min.y - est_h - 6.0).max(viewport_rect.min.y + 8.0)
+    };
+    let pos = egui::pos2(x, y);
     let card = egui::Frame::NONE
         .fill(tokens.surface_elevated)
         .stroke(egui::Stroke::new(1.2, tokens.scan_accent))

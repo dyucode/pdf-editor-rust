@@ -12,7 +12,7 @@ use pdf_core::document::{
     BlockContent, BlockEngineKind, BlockId, DocumentId, DocumentSession, EditCapability,
     EditableBlock, RevisionId, RichSpan, ScanRepairParams, SourceAnchor, TextAlignment,
 };
-use pdf_core::export::materialize_revision;
+use pdf_core::export::materialize_revision_for_page;
 use pdf_core::geometry::{PageViewportTransform, ParagraphGeometry, RectPt, ScreenPoint};
 use pdf_core::rendering::{PageRenderer, RgbaBitmap, TileCoord};
 use pdf_core::scan::{sample_deep_ink_and_paper, OcrBackend, TractPaddleOcr};
@@ -29,7 +29,11 @@ pub enum JobPriority {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobKind {
-    CleanEditingSurface { block_id: BlockId, dpi_milli: u32 },
+    CleanEditingSurface {
+        block_id: BlockId,
+        dpi_milli: u32,
+        scan_params_hash: u64,
+    },
     FullPageRender { dpi_milli: u32, original: bool },
     ThumbnailRender { dpi_milli: u32 },
     TileRender { coord: TileCoord },
@@ -54,6 +58,7 @@ pub enum WorkerRequest {
         session: DocumentSession,
         block_id: BlockId,
         dpi: f32,
+        scan_params_override: Option<ScanRepairParams>,
     },
     FullPageRender {
         session: DocumentSession,
@@ -330,7 +335,7 @@ fn effective_pdf_bytes_for_page(
     {
         Ok(session.source_bytes.to_vec())
     } else {
-        materialize_revision(session, rev, catalog, None)
+        materialize_revision_for_page(session, rev, catalog, None, Some(page_index))
     }
 }
 
@@ -364,17 +369,18 @@ fn execute_job(
             session,
             block_id,
             dpi,
+            scan_params_override,
         } => {
-            // For scanned image blocks, materialize temporary deletion of `block_id` so Telea inpainting
-            // produces the exact grain-matched clean background surface!
+            // For scanned image blocks, materialize page-local temporary deletion of `block_id`
+            // (honoring live `scan_params_override` — fixes M2 & M13!)
             let is_scan = session
                 .block_at_revision(key.revision, *block_id)
                 .is_some_and(|b| b.engine == BlockEngineKind::ScannedImage);
             let res = if is_scan {
                 let mut temp = session.clone();
-                temp.delete_block(*block_id);
+                temp.delete_block_with_scan_params(*block_id, *scan_params_override);
                 let rev = temp.current_revision();
-                materialize_revision(&temp, rev, catalog, None)
+                materialize_revision_for_page(&temp, rev, catalog, None, Some(key.page_index))
                     .and_then(|bytes| PageRenderer::render_full_page_pdf_bytes(&bytes, key.page_index, *dpi))
             } else {
                 PageRenderer::render_clean_editing_surface(

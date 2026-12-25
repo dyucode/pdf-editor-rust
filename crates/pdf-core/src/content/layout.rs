@@ -43,7 +43,7 @@ fn strip_subset_tag(ps_name: &str) -> String {
 }
 
 fn is_non_horizontal_or_unverified(g: &SourceGlyph) -> bool {
-    if !g.has_authoritative_advance {
+    if !g.has_authoritative_advance || !g.has_verified_unicode {
         return true;
     }
     // Check effective baseline direction `points[0] -> points[1]` in normalized `PagePoint` space:

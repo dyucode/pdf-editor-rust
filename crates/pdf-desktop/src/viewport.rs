@@ -32,8 +32,8 @@ impl ViewportState {
     }
 
     pub fn zoom_around_screen_point(&mut self, factor: f64, anchor_in_canvas: egui::Pos2) {
-        let old_z = self.zoom.max(0.05);
-        let new_z = (old_z * factor).clamp(0.35, 4.0);
+        let old_z = self.zoom.max(0.02);
+        let new_z = (old_z * factor).clamp(0.05, 4.0);
         let ratio = (new_z / old_z) as f32;
         let rel = anchor_in_canvas.to_vec2() - self.pan_offset;
         self.pan_offset = anchor_in_canvas.to_vec2() - rel * ratio;
@@ -47,8 +47,8 @@ impl ViewportState {
         page_w_pt: f64,
         page_h_pt: f64,
     ) {
-        let target = new_zoom.clamp(0.35, 4.0);
-        let factor = target / self.zoom.max(0.05);
+        let target = new_zoom.clamp(0.05, 4.0);
+        let factor = target / self.zoom.max(0.02);
         let center = egui::pos2(canvas_size.x * 0.5, canvas_size.y * 0.5);
         self.zoom_around_screen_point(factor, center);
         self.needs_initial_fit = false;
@@ -70,7 +70,8 @@ impl ViewportState {
         let usable_h = (canvas_size.y - top_pad - bottom_pad).max(200.0) as f64;
         let zx = usable_w / page_w_pt.max(1.0);
         let zy = usable_h / page_h_pt.max(1.0);
-        self.zoom = zx.min(zy).clamp(0.40, 2.20);
+        // U5: Allow down to 5% zoom so oversized architectural sheets fit completely in window!
+        self.zoom = zx.min(zy).clamp(0.05, 2.20);
         let rendered_w = (page_w_pt * self.zoom) as f32;
         let rendered_h = (page_h_pt * self.zoom) as f32;
         let cx = ((canvas_size.x - rendered_w) * 0.5).max(20.0);
@@ -82,7 +83,7 @@ impl ViewportState {
 
     pub fn fit_page_width(&mut self, canvas_size: egui::Vec2, page_width_pt: f64) {
         let usable_w = (canvas_size.x - 88.0).max(200.0) as f64;
-        self.zoom = (usable_w / page_width_pt.max(1.0)).clamp(0.35, 3.0);
+        self.zoom = (usable_w / page_width_pt.max(1.0)).clamp(0.05, 3.0);
         let rendered_w = (page_width_pt * self.zoom) as f32;
         self.pan_offset = egui::vec2(((canvas_size.x - rendered_w) * 0.5).max(20.0), 58.0);
         self.needs_initial_fit = false;

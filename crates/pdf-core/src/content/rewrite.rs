@@ -71,25 +71,20 @@ fn ensure_page_owns_top_stream(doc: &mut Document, page_id: ObjectId, stream_id:
     if ref_count <= 1 {
         return stream_id;
     }
+    let page_streams = get_page_content_stream_ids(doc, page_id);
     let Some(cloned_obj) = doc.get_object(stream_id).ok().cloned() else {
         return stream_id;
     };
     let new_sid = doc.add_object(cloned_obj);
+    let rewritten_refs: Vec<Object> = page_streams
+        .into_iter()
+        .map(|sid| Object::Reference(if sid == stream_id { new_sid } else { sid }))
+        .collect();
     if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
-        if let Ok(contents) = page_dict.get_mut(b"Contents") {
-            match contents {
-                Object::Reference(r) if *r == stream_id => *r = new_sid,
-                Object::Array(arr) => {
-                    for item in arr.iter_mut() {
-                        if let Object::Reference(r) = item {
-                            if *r == stream_id {
-                                *r = new_sid;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if rewritten_refs.len() == 1 {
+            page_dict.set("Contents", rewritten_refs.into_iter().next().unwrap());
+        } else {
+            page_dict.set("Contents", Object::Array(rewritten_refs));
         }
     }
     new_sid

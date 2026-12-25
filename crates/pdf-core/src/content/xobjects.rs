@@ -73,13 +73,42 @@ pub fn get_page_content_stream_ids(doc: &Document, page_id: ObjectId) -> Vec<Obj
     let Ok(contents) = page_dict.get(b"Contents") else {
         return Vec::new();
     };
-    match contents {
-        Object::Reference(id) => vec![*id],
-        Object::Array(arr) => arr
-            .iter()
-            .filter_map(|item| item.as_reference().ok())
-            .collect(),
-        _ => Vec::new(),
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    collect_content_stream_ids_rec(doc, contents, &mut out, &mut visited);
+    out
+}
+
+fn collect_content_stream_ids_rec(
+    doc: &Document,
+    obj: &Object,
+    out: &mut Vec<ObjectId>,
+    visited: &mut HashSet<ObjectId>,
+) {
+    match obj {
+        Object::Reference(id) => {
+            if !visited.insert(*id) {
+                return;
+            }
+            match doc.get_object(*id) {
+                Ok(Object::Stream(_)) => out.push(*id),
+                Ok(Object::Array(arr)) => {
+                    for item in arr {
+                        collect_content_stream_ids_rec(doc, item, out, visited);
+                    }
+                }
+                Ok( nested @ Object::Reference(_) ) => {
+                    collect_content_stream_ids_rec(doc, nested, out, visited);
+                }
+                _ => {}
+            }
+        }
+        Object::Array(arr) => {
+            for item in arr {
+                collect_content_stream_ids_rec(doc, item, out, visited);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -193,6 +222,31 @@ impl PdfFontInfo {
             }
         }
         (self.default_width, false)
+    }
+
+    /// Independently verifies whether character code `code` decodes to a trustworthy Unicode string
+    /// (either via an explicit `/ToUnicode` entry or a verified standard single-byte encoding without
+    /// custom `/Differences` — fixes B3).
+    pub fn has_verified_unicode_for_code(&self, code: u32) -> bool {
+        if self.to_unicode.contains_key(&code) {
+            return true;
+        }
+        if self.is_type0 || self.has_custom_differences || !self.encoding_verified || code > 0xFF {
+            return false;
+        }
+        let b = code as u8;
+        match self.simple_encoding {
+            SimpleFontEncoding::Custom => false,
+            SimpleFontEncoding::WinAnsi => {
+                (0x20..=0x7E).contains(&b)
+                    || matches!(b, 0x80 | 0x91..=0x97)
+                    || b >= 0xA0
+            }
+            SimpleFontEncoding::MacRoman => (0x20..=0x7E).contains(&b),
+            SimpleFontEncoding::Standard => {
+                (0x20..=0x7E).contains(&b) && b != 0x27 && b != 0x60
+            }
+        }
     }
 }
 
@@ -767,7 +821,7 @@ fn parse_tounicode_cmap(data: &[u8], map: &mut HashMap<u32, String>) {
 
 fn parse_hex_u32(tok: &str) -> Option<u32> {
     let clean = tok.trim().trim_start_matches('<').trim_end_matches('>');
-    if clean.is_empty() {
+    if clean.is_empty() || clean.len() > 8 || !clean.is_ascii() {
         return None;
     }
     u32::from_str_radix(clean, 16).ok()
@@ -775,19 +829,22 @@ fn parse_hex_u32(tok: &str) -> Option<u32> {
 
 fn parse_hex_utf16(tok: &str) -> Option<String> {
     let clean = tok.trim().trim_start_matches('<').trim_end_matches('>');
-    if clean.is_empty() {
+    if clean.is_empty() || !clean.is_ascii() {
         return None;
     }
     if clean.len() <= 2 {
         let b = u8::from_str_radix(clean, 16).ok()?;
         return Some((b as char).to_string());
     }
-    let mut u16s = Vec::new();
-    let mut idx = 0;
-    while idx + 4 <= clean.len() {
-        let unit = u16::from_str_radix(&clean[idx..idx + 4], 16).ok()?;
+    let bytes = clean.as_bytes();
+    let mut u16s = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let s = std::str::from_utf8(chunk).ok()?;
+        let unit = u16::from_str_radix(s, 16).ok()?;
         u16s.push(unit);
-        idx += 4;
+    }
+    if u16s.is_empty() {
+        return None;
     }
     String::from_utf16(&u16s).ok()
 }

@@ -35,6 +35,7 @@ pub struct SourceGlyph {
     pub stream_ctm: Affine2D,
     pub advance_text_space: f64,
     pub has_authoritative_advance: bool,
+    pub has_verified_unicode: bool,
     pub page_quad: QuadPt,
     pub draw_sequence: u64,
 }

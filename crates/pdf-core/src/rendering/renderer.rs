@@ -10,7 +10,7 @@ use lopdf::Document;
 
 use crate::content::{interpret_page, reconstruct_paragraphs, LayoutGranularity};
 use crate::document::{BlockId, DocumentId, DocumentSession, RevisionId};
-use crate::export::materialize_revision;
+use crate::export::materialize::materialize_revision_for_page;
 use crate::typography::FontCatalog;
 use crate::{PdfCoreError, Result};
 
@@ -214,8 +214,13 @@ impl PageRenderer {
         dpi: f32,
         catalog: &mut FontCatalog,
     ) -> Result<RgbaBitmap> {
-        let suppressed_pdf =
-            materialize_revision(session, revision, catalog, Some(editing_block_id))?;
+        let suppressed_pdf = materialize_revision_for_page(
+            session,
+            revision,
+            catalog,
+            Some(editing_block_id),
+            Some(page_index),
+        )?;
         Self::render_full_page_pdf_bytes(&suppressed_pdf, page_index, dpi)
     }
 
@@ -226,7 +231,8 @@ impl PageRenderer {
         dpi: f32,
         catalog: &mut FontCatalog,
     ) -> Result<Vec<u8>> {
-        let materialized = materialize_revision(session, revision, catalog, None)?;
+        let materialized =
+            materialize_revision_for_page(session, revision, catalog, None, Some(page_index))?;
         let pixmap = Self::render_pixmap(&materialized, page_index, dpi)?;
         pixmap
             .into_png()

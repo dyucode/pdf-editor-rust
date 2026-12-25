@@ -21,11 +21,28 @@ pub fn materialize_revision(
     catalog: &mut FontCatalog,
     suppress_extra_block: Option<BlockId>,
 ) -> Result<Vec<u8>> {
+    materialize_revision_for_page(session, revision, catalog, suppress_extra_block, None)
+}
+
+/// Materializes `revision`, optionally restricting stream/scan rewriting strictly to `only_page`
+/// so single-page interactive previews and PNG exports don't re-rasterize 50 other dirty pages (fixes M13).
+pub fn materialize_revision_for_page(
+    session: &DocumentSession,
+    revision: RevisionId,
+    catalog: &mut FontCatalog,
+    suppress_extra_block: Option<BlockId>,
+    only_page: Option<u32>,
+) -> Result<Vec<u8>> {
     let mut doc = Document::load_mem(&session.source_bytes)
         .map_err(|e| PdfCoreError::Parse(format!("Load source_bytes failed: {e}")))?;
     let page_count = doc.get_pages().len() as u32;
 
     for page_idx in 0..page_count {
+        if let Some(target_p) = only_page {
+            if page_idx != target_p {
+                continue;
+            }
+        }
         let mut active_blocks: Vec<EditableBlock> = session
             .resolved_dirty_blocks_at_revision(revision, page_idx)
             .into_iter()

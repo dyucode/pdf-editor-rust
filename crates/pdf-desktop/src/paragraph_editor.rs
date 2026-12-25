@@ -8,7 +8,7 @@ use pdf_core::document::{
     ScanRepairParams, SourceAnchor, TextAlignment,
 };
 use pdf_core::geometry::{PagePoint, PageViewportTransform, ParagraphGeometry, RectPt};
-use pdf_core::scan::rasterize_layout_to_rgba;
+use pdf_core::scan::{clamp_paragraph_raster_dpi, rasterize_layout_to_rgba};
 use pdf_core::typography::{
     fit_paragraph_font_scale, resolve_paragraph_layout, CaretNavigator, CaretStop, FontCatalog,
     FontMatchResult, ParagraphLayout, ParagraphLayoutMode,
@@ -74,6 +74,7 @@ pub struct ParagraphEditingSession {
     pub draft_alignment: TextAlignment,
     pub draft_auto_shrink: bool,
     pub draft_geometry: ParagraphGeometry,
+    pub original_page_bounds: RectPt,
     pub draft_scan_params: ScanRepairParams,
     pub ocr_confidence: Option<f32>,
     pub font_match: Option<FontMatchResult>,
@@ -108,6 +109,7 @@ impl Default for ParagraphEditingSession {
             draft_alignment: TextAlignment::Left,
             draft_auto_shrink: false,
             draft_geometry: ParagraphGeometry::from_page_rect(RectPt::new(0.0, 0.0, 120.0, 24.0)),
+            original_page_bounds: RectPt::new(0.0, 0.0, 120.0, 24.0),
             draft_scan_params: ScanRepairParams::default(),
             ocr_confidence: None,
             font_match: None,
@@ -161,6 +163,7 @@ impl ParagraphEditingSession {
         self.draft_alignment = TextAlignment::Left;
         self.draft_auto_shrink = false;
         self.draft_geometry = ParagraphGeometry::from_page_rect(rect);
+        self.original_page_bounds = rect;
         self.draft_scan_params = ScanRepairParams::default();
         self.ocr_confidence = None;
         self.font_match = Some(matched);
@@ -270,6 +273,7 @@ impl ParagraphEditingSession {
         self.draft_alignment = align;
         self.draft_auto_shrink = shrink;
         self.draft_geometry = blk.geometry;
+        self.original_page_bounds = blk.original_geometry.page_bounds().union(&blk.geometry.page_bounds());
         self.draft_scan_params = blk.scan_params;
         self.ocr_confidence = ocr_conf;
         self.font_match = Some(matched);
@@ -299,6 +303,24 @@ impl ParagraphEditingSession {
         let uses_live_reflow_layer =
             self.layout_mode == ParagraphLayoutMode::EditedReflow || self.source_original_quads.is_none();
         self.is_active() && self.clean_surface_ready && uses_live_reflow_layer
+    }
+
+    /// M1: When the user has begun editing (`EditedReflow`) BEFORE the background `CleanEditingSurface`
+    /// arrives (or if clean-surface rendering failed), immediately paint a provisional paper backdrop
+    /// + live replacement glyphs so typing has 0 ms visible latency!
+    pub fn should_paint_provisional_backdrop_and_glyphs(&self, layer2_painted: bool) -> bool {
+        self.is_active()
+            && !layer2_painted
+            && self.provisional_insert_page.is_none()
+            && self.layout_mode == ParagraphLayoutMode::EditedReflow
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
     }
 
     pub fn take_ready_ime_transition(&mut self) -> Option<PendingImeTransition> {
@@ -641,8 +663,9 @@ impl ParagraphEditingSession {
                     return None;
                 }
                 let id = self.active_block?;
+                let params = self.draft_scan_params;
                 self.cancel_draft();
-                doc.delete_block(id)
+                doc.delete_block_with_scan_params(id, Some(params))
             }
             ToolbarAction::DeleteBlock => {
                 if self.provisional_insert_page.is_some() {
@@ -735,6 +758,11 @@ impl ParagraphEditingSession {
                 before_chars,
                 after_chars,
             } => {
+                let mut safe_caret = self.caret_byte.min(self.cached_plain_text.len());
+                while safe_caret > 0 && !self.cached_plain_text.is_char_boundary(safe_caret) {
+                    safe_caret -= 1;
+                }
+                self.caret_byte = safe_caret;
                 let pre = &self.cached_plain_text[..self.caret_byte];
                 let post = &self.cached_plain_text[self.caret_byte..];
                 let del_start = pre
@@ -873,7 +901,7 @@ impl ParagraphEditingSession {
         }
 
         if key == egui::Key::Escape {
-            if self.selection_anchor_byte.is_some() {
+            if self.selected_byte_range().is_some() {
                 self.selection_anchor_byte = None;
             } else {
                 self.cancel_draft();
@@ -1215,14 +1243,31 @@ impl ParagraphEditingSession {
             }
         }
 
-        // 3. B7 + M10: Paint replacement glyphs ONLY when Layer 2 clean surface was actually painted
-        // on this frame (or for provisional net-new insertions that have no underlying glyphs)!
-        let can_paint_glyphs = self.should_paint_replacement_glyphs()
-            && (layer2_surface_painted || self.provisional_insert_page.is_some());
+        // 3. B7 + M1 + M10: Paint replacement glyphs whenever Layer 2 clean surface is painted,
+        // provisional net-new insert is active, OR the user has already started typing (`EditedReflow`)
+        // while background clean surface is still generating (using an immediate provisional paper backdrop)!
+        let use_provisional_backdrop =
+            self.should_paint_provisional_backdrop_and_glyphs(layer2_surface_painted);
+        if use_provisional_backdrop {
+            let cover_pt = self.original_page_bounds.union(&page_rect);
+            let cover_scr = ViewportState::page_rect_to_screen(xform, cover_pt);
+            let paper_fill = if self.engine == BlockEngineKind::ScannedImage {
+                egui::Color32::from_rgba_unmultiplied(249, 247, 242, 246)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 246)
+            };
+            painter.rect_filled(cover_scr.expand(1.5), egui::CornerRadius::same(2), paper_fill);
+        }
+
+        let can_paint_glyphs = (self.should_paint_replacement_glyphs()
+            && (layer2_surface_painted || self.provisional_insert_page.is_some()))
+            || use_provisional_backdrop;
         if can_paint_glyphs {
             if let Some(layout) = &self.cached_layout {
                 let ppp = ui.ctx().pixels_per_point() as f64;
-                let eff_dpi = (72.0 * xform.zoom * ppp).clamp(72.0, 360.0);
+                let max_tex_side = ui.input(|i| i.max_texture_side as u32).max(1024);
+                let raw_dpi = (72.0 * xform.zoom * ppp).clamp(72.0, 360.0);
+                let eff_dpi = clamp_paragraph_raster_dpi(layout, raw_dpi, max_tex_side);
                 let realism = if self.engine == BlockEngineKind::ScannedImage {
                     self.draft_scan_params.scan_realism
                 } else {

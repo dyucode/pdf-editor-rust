@@ -114,6 +114,7 @@ fn execute_atomic_write(
     session: &DocumentSession,
     target_path: &Path,
     expected_baseline: Option<FileFingerprint>,
+    extra_fonts_dir: Option<&Path>,
 ) -> Result<SaveOutcome> {
     verify_expected_baseline(target_path, expected_baseline)?;
 
@@ -129,7 +130,7 @@ fn execute_atomic_write(
     }
 
     let rev = session.current_revision();
-    let mut catalog = FontCatalog::load_essential_system_fonts(None);
+    let mut catalog = FontCatalog::load_essential_system_fonts(extra_fonts_dir);
     let pdf_bytes = materialize_revision(session, rev, &mut catalog, None)?;
     validate_pdf_bytes(&pdf_bytes)?;
 
@@ -176,6 +177,7 @@ pub struct SaveCoordinator {
     slots: Mutex<HashMap<PathBuf, Arc<DestinationSlot>>>,
     inflight_count: AtomicUsize,
     next_seq: AtomicU64,
+    extra_fonts_dir: Option<PathBuf>,
 }
 
 impl Default for SaveCoordinator {
@@ -184,6 +186,7 @@ impl Default for SaveCoordinator {
             slots: Mutex::new(HashMap::new()),
             inflight_count: AtomicUsize::new(0),
             next_seq: AtomicU64::new(1),
+            extra_fonts_dir: None,
         }
     }
 }
@@ -191,6 +194,13 @@ impl Default for SaveCoordinator {
 impl SaveCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_extra_fonts_dir(extra_fonts_dir: Option<PathBuf>) -> Self {
+        Self {
+            extra_fonts_dir,
+            ..Self::default()
+        }
     }
 
     /// Allocates a strictly monotonic save request sequence synchronously at user action time (fixes B1).
@@ -328,6 +338,7 @@ impl SaveCoordinator {
                 &cur_job.session,
                 target_path,
                 consumed_base,
+                self.extra_fonts_dir.as_deref(),
             );
 
             let mut guard = slot.state.lock().unwrap();
@@ -1248,6 +1259,228 @@ mod tests {
             ocr_bmp.byte_len() <= 48 * 1024 * 1024,
             "R3-M3 failure: giant 200-DPI OCR render allocated {} bytes (> 48 MiB safety cap)!",
             ocr_bmp.byte_len()
+        );
+    }
+
+    #[test]
+    fn test_joint_audit_unverified_unicode_scan_overflow_indirect_contents_and_text_state() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+
+        // 1. Malformed CMap UTF-8 slicing safety (`xobjects.rs:782`): invalid raw bytes MUST NOT panic!
+        let mut bad_cmap = b"1 beginbfchar <0001> <0041".to_vec();
+        bad_cmap.extend_from_slice(&[0xFF, 0xFE, b'1', b'2', b'3', b'4', b'>']);
+        bad_cmap.extend_from_slice(b" endbfchar");
+
+        // 2. B3: Identity-H without `/ToUnicode` AND custom `/Differences` without `/ToUnicode`
+        // MUST NOT be granted `NativeEditable`!
+        let mut doc_b3 = Document::with_version("1.7");
+        let pages_b3 = doc_b3.new_object_id();
+        let bad_tu_id = doc_b3.add_object(Stream::new(lopdf::Dictionary::new(), bad_cmap));
+        let cid_desc = doc_b3.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2",
+            "BaseFont" => "CustomSubset", "DW" => 1000,
+        });
+        let f_ident_no_tu = doc_b3.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0",
+            "BaseFont" => "CustomSubset", "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![cid_desc.into()],
+        });
+        let f_diff_no_tu = doc_b3.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "CustomDiffFont",
+            "FirstChar" => 65, "LastChar" => 66, "Widths" => vec![600.into(), 600.into()],
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![65.into(), Object::Name(b"bullet".to_vec())],
+            },
+            "ToUnicode" => bad_tu_id,
+        });
+        let res_b3 = doc_b3.add_object(dictionary! {
+            "Font" => dictionary! { "FID" => f_ident_no_tu, "FDF" => f_diff_no_tu }
+        });
+        let s1 = doc_b3.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["FID".into(), 12.into()]),
+                    Operation::new("Td", vec![60.into(), 720.into()]),
+                    Operation::new("Tj", vec![Object::String(vec![0x00, 0x03, 0x00, 0x04], lopdf::StringFormat::Hexadecimal)]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let s2 = doc_b3.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["FDF".into(), 12.into()]),
+                    Operation::new("Td", vec![60.into(), 660.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("AB")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        // M12: Indirectly referenced `/Contents` array (`15 0 R -> [s1, s2]`)!
+        let indirect_contents_arr = doc_b3.add_object(Object::Array(vec![s1.into(), s2.into()]));
+        let p_b3 = doc_b3.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_b3,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_b3,
+            "Contents" => indirect_contents_arr,
+        });
+        doc_b3.objects.insert(
+            pages_b3,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p_b3.into()], "Count" => 1 }),
+        );
+        let cat_b3 = doc_b3.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_b3 });
+        doc_b3.trailer.set("Root", cat_b3);
+
+        let ip_b3 = interpret_page(&doc_b3, 0).expect("M12 failure: indirect /Contents array failed to interpret!");
+        assert!(
+            ip_b3.glyphs.len() >= 4,
+            "M12 failure: indirect /Contents array did not read both content streams!"
+        );
+        let blks_b3 = crate::content::reconstruct_paragraphs(&ip_b3, LayoutGranularity::Paragraph, 1);
+        for blk in &blks_b3 {
+            assert_eq!(
+                blk.capability,
+                crate::document::EditCapability::ManualRegionOnly,
+                "B3 failure: font without verified Unicode decoding was granted {:?} instead of ManualRegionOnly!",
+                blk.capability
+            );
+        }
+
+        // 3. B2: 1-line scan block edited to 3 overflowing lines MUST NOT silently crop lines 2 & 3 on save!
+        let tight_rect = RectPt::new(60.0, 100.0, 260.0, 118.0);
+        let tight_geom = ParagraphGeometry::from_page_rect(tight_rect);
+        let mut scan_doc = Document::with_version("1.7");
+        let sp_pages = scan_doc.new_object_id();
+        let white_img = scan_doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 200, "Height" => 200,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            vec![248u8; 200 * 200 * 3],
+        ));
+        let sp_res = scan_doc.add_object(dictionary! { "XObject" => dictionary! { "Im0" => white_img } });
+        let sp_c = scan_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("cm", vec![595.into(), 0.into(), 0.into(), 842.into(), 0.into(), 0.into()]),
+                    Operation::new("Do", vec![Object::Name(b"Im0".to_vec())]),
+                    Operation::new("Q", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let sp_p = scan_doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => sp_pages,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => sp_res, "Contents" => sp_c,
+        });
+        scan_doc.objects.insert(
+            sp_pages,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![sp_p.into()], "Count" => 1 }),
+        );
+        let sp_cat = scan_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => sp_pages });
+        scan_doc.trailer.set("Root", sp_cat);
+        let mut raw_scan = Vec::new();
+        scan_doc.save_to(&mut raw_scan).unwrap();
+
+        let multiline_content = BlockContent::Text {
+            spans: vec![RichSpan {
+                text: "第一行扫描内容\n第二行超出原框\n第三行绝不裁剪".to_string(),
+                font_family: "SimHei".to_string(),
+                font_size_pt: 14.0,
+                color: ColorRgba::rgb(18, 18, 18),
+                bold: true,
+                italic: false,
+            }],
+            line_height_factor: 1.35,
+            alignment: TextAlignment::Left,
+            auto_shrink: false,
+        };
+        let sess_b2 = DocumentSession::new(
+            DocumentId(401),
+            raw_scan,
+            vec![crate::document::EditableBlock {
+                id: crate::document::BlockId(1),
+                engine: crate::document::BlockEngineKind::ScannedImage,
+                capability: crate::document::EditCapability::ScanEditable,
+                source: crate::document::SourceAnchor::ScanRegion {
+                    page_index: 0,
+                    original_bounds: tight_rect,
+                    hidden_ocr_glyph_ids: Vec::new(),
+                    ocr_confidence: 0.99,
+                },
+                original_content: BlockContent::Deleted,
+                original_geometry: tight_geom,
+                current: multiline_content,
+                geometry: tight_geom,
+                scan_params: crate::document::ScanRepairParams {
+                    scan_realism: 0.0,
+                    ..Default::default()
+                },
+                z_order: 1,
+                dirty: true,
+                version: 1,
+            }],
+        );
+        let saved_b2 =
+            materialize_revision(&sess_b2, sess_b2.current_revision(), &mut catalog, None).unwrap();
+        let bmp_b2 = PageRenderer::render_full_page_pdf_bytes(&saved_b2, 0, 72.0).unwrap();
+        let mut third_line_dark_px = 0usize;
+        for y in 136..162 {
+            for x in 60..220 {
+                let idx = ((y * bmp_b2.width + x) * 4) as usize;
+                if bmp_b2.pixels[idx] < 120 {
+                    third_line_dark_px += 1;
+                }
+            }
+        }
+        assert!(
+            third_line_dark_px > 20,
+            "B2 failure: 3rd line of overflowing scan replacement was silently cropped on save! dark_px={third_line_dark_px}"
+        );
+
+        // 4. B4: Huge paragraph rasterization at 288 DPI MUST obey <= 4096 side & <= 16 MiB RGBA budget!
+        let huge_spans = vec![RichSpan {
+            text: "超长多行粘贴测试\n".repeat(120),
+            font_family: "SimSun".to_string(),
+            font_size_pt: 16.0,
+            color: ColorRgba::BLACK,
+            bold: false,
+            italic: false,
+        }];
+        let huge_lay = crate::typography::shape_paragraph(
+            &mut catalog,
+            &huge_spans,
+            RectPt::new(0.0, 0.0, 1600.0, 3200.0),
+            1.4,
+            TextAlignment::Left,
+        );
+        let huge_rgba =
+            crate::scan::rasterize_layout_to_rgba(&mut catalog, &huge_lay, 288.0, 0.0, 1);
+        assert!(
+            huge_rgba.width() <= 4096 && huge_rgba.height() <= 4096,
+            "B4 failure: paragraph texture dimensions {}x{} exceeded 4096 GPU side cap!",
+            huge_rgba.width(),
+            huge_rgba.height()
+        );
+        assert!(
+            huge_rgba.as_raw().len() <= 16 * 1024 * 1024,
+            "B4 failure: paragraph RGBA buffer allocated {} bytes (> 16 MiB budget)!",
+            huge_rgba.as_raw().len()
         );
     }
 }

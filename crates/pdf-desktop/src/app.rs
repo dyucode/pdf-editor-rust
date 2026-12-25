@@ -114,6 +114,7 @@ pub struct PdfEditorApp {
     pub page_specs: Vec<PageBoxSpec>,
 
     pub viewport: ViewportState,
+    pub last_canvas_size: egui::Vec2,
     pub compare_toggle_latched: bool,
     pub editor: ParagraphEditingSession,
     pub canvas_state: CanvasUiState,
@@ -175,6 +176,7 @@ impl PdfEditorApp {
             current_page: 0,
             page_specs: Vec::new(),
             viewport: ViewportState::default(),
+            last_canvas_size: egui::vec2(1160.0, 800.0),
             compare_toggle_latched: false,
             editor: ParagraphEditingSession::default(),
             canvas_state: CanvasUiState::default(),
@@ -1180,14 +1182,14 @@ impl PdfEditorApp {
                         || self.session.as_ref().is_some_and(|s| s.can_redo());
 
                     if ui
-                        .add_enabled(can_undo, egui::Button::new("↶ 撤销"))
+                        .add_enabled(can_undo, egui::Button::new("撤销"))
                         .on_hover_text("撤销 (Ctrl+Z)")
                         .clicked()
                     {
                         self.perform_undo();
                     }
                     if ui
-                        .add_enabled(can_redo, egui::Button::new("↷ 重做"))
+                        .add_enabled(can_redo, egui::Button::new("重做"))
                         .on_hover_text("重做 (Ctrl+Y / Ctrl+Shift+Z)")
                         .clicked()
                     {
@@ -1326,13 +1328,15 @@ impl PdfEditorApp {
     fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
         let bar_frame = egui::Frame::NONE
             .fill(self.tokens.app_chrome)
-            .inner_margin(egui::Margin::symmetric(14, 4))
+            .inner_margin(egui::Margin::symmetric(14, 5))
             .stroke(egui::Stroke::new(1.0, self.tokens.hairline_border));
 
         egui::Panel::bottom("pdf_bottom_status_bar")
-            .exact_size(28.0)
+            .exact_size(38.0)
             .frame(bar_frame)
             .show(ui, |ui| {
+                ui.spacing_mut().interact_size = egui::vec2(28.0, 26.0);
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                 ui.horizontal_centered(|ui| {
                     if let Some(sess) = &self.session {
                         ui.label(
@@ -1342,7 +1346,8 @@ impl PdfEditorApp {
                                 self.page_count
                             ))
                             .size(12.5)
-                            .strong(),
+                            .strong()
+                            .color(self.tokens.text_primary),
                         );
                         ui.separator();
 
@@ -1357,17 +1362,17 @@ impl PdfEditorApp {
                             .count();
 
                         let cap_text = if self.ocr_inflight_pages.contains(&self.current_page) {
-                            "⟳ 正在离线识别本页扫描文字…（可自由滚动或框选修复）".to_string()
+                            "⟳ 正在离线识别本页扫描文字…（按住空白处可直接拖动页面）".to_string()
                         } else if vec_cnt > 0 && scan_cnt > 0 {
-                            format!("混合页面 · 电子段落 {vec_cnt} 处 / 扫描段落 {scan_cnt} 处")
+                            format!("混合页面 · 电子段落 {vec_cnt} 处 / 扫描区域 {scan_cnt} 处（单击改字，拖空白移动）")
                         } else if vec_cnt > 0 {
-                            format!("电子文本 · 可直接编辑 ({vec_cnt} 处段落)")
+                            format!("电子文本 · 可直接编辑 {vec_cnt} 处段落（单击文字修改，拖动页面移动）")
                         } else if scan_cnt > 0 {
-                            format!("扫描文档 · 离线 OCR 就绪 ({scan_cnt} 处区域)")
+                            format!("扫描文档 · 离线识别 {scan_cnt} 处文字（单击黄框修改，拖动页面移动）")
                         } else if self.assets.models_dir.is_none() {
                             "未检测到离线 OCR 模型 · 仍可使用「框选修复」智能擦除或双击插入文字".to_string()
                         } else {
-                            "双击空白处可插入新段落 · 或使用「框选修复」选区识别".to_string()
+                            "双击空白处可插入新段落 · 或使用顶部「框选修复」选区识别".to_string()
                         };
                         ui.label(
                             egui::RichText::new(cap_text)
@@ -1392,43 +1397,48 @@ impl PdfEditorApp {
                     }
 
                     if self.session.is_some() {
+                        let (pw, ph) = self
+                            .page_specs
+                            .get(self.current_page as usize)
+                            .copied()
+                            .map(ViewportState::display_dimensions_pt)
+                            .unwrap_or((595.0, 842.0));
+                        let csize = self.last_canvas_size;
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .button("适应页宽")
-                                .on_hover_text("自动缩放页面宽度以匹配当前窗口")
+                                .on_hover_text("放大以横向铺满画布宽度并居中")
                                 .clicked()
                             {
-                                let pw = self
-                                    .page_specs
-                                    .get(self.current_page as usize)
-                                    .map(|s| s.media_box.width())
-                                    .unwrap_or(595.0);
-                                let avail = ui.ctx().content_rect().size()
-                                    - egui::vec2(
-                                        if self.prefs.show_thumbnails {
-                                            160.0
-                                        } else {
-                                            0.0
-                                        },
-                                        90.0,
-                                    );
-                                self.viewport.fit_page_width(avail, pw);
+                                self.viewport.fit_page_width(csize, pw);
+                                self.viewport.clamp_pan(csize, pw, ph);
                                 self.schedule_visible_page_jobs();
                             }
-                            if ui.button("+").on_hover_text("放大视图").clicked() {
-                                self.viewport.zoom = (self.viewport.zoom * 1.15).clamp(0.35, 4.0);
+                            if ui
+                                .button("适应整页")
+                                .on_hover_text("完整显示整页内容并在窗口正中对齐")
+                                .clicked()
+                            {
+                                self.viewport.fit_page_in_canvas(csize, pw, ph);
+                                self.schedule_visible_page_jobs();
+                            }
+                            if ui.button("+").on_hover_text("围绕中心放大视图").clicked() {
+                                let nz = (self.viewport.zoom * 1.18).clamp(0.35, 4.0);
+                                self.viewport.set_zoom_around_center(nz, csize, pw, ph);
                                 self.schedule_visible_page_jobs();
                             }
                             if ui
                                 .button(format!("{:.0}%", self.viewport.zoom * 100.0))
-                                .on_hover_text("点击重置为 100% 实际大小 (Ctrl+0)")
+                                .on_hover_text("点击重置为 100% 实际大小并居中 (Ctrl+0)")
                                 .clicked()
                             {
-                                self.viewport.zoom = 1.0;
+                                self.viewport.set_zoom_around_center(1.0, csize, pw, ph);
                                 self.schedule_visible_page_jobs();
                             }
-                            if ui.button("−").on_hover_text("缩小视图").clicked() {
-                                self.viewport.zoom = (self.viewport.zoom / 1.15).clamp(0.35, 4.0);
+                            if ui.button("−").on_hover_text("围绕中心缩小视图").clicked() {
+                                let nz = (self.viewport.zoom / 1.18).clamp(0.35, 4.0);
+                                self.viewport.set_zoom_around_center(nz, csize, pw, ph);
                                 self.schedule_visible_page_jobs();
                             }
                         });
@@ -1458,7 +1468,8 @@ impl PdfEditorApp {
                     ui.label(
                         egui::RichText::new(format!("页面  {}", self.page_count))
                             .size(13.0)
-                            .strong(),
+                            .strong()
+                            .color(self.tokens.text_primary),
                     );
                 });
                 ui.add_space(6.0);
@@ -1469,10 +1480,10 @@ impl PdfEditorApp {
                         let aspect = self
                             .page_specs
                             .get(p as usize)
+                            .copied()
                             .map(|s| {
-                                let w = s.media_box.width().max(1.0);
-                                let h = s.media_box.height().max(1.0);
-                                (h / w) as f32
+                                let (w, h) = ViewportState::display_dimensions_pt(s);
+                                (h.max(1.0) / w.max(1.0)) as f32
                             })
                             .unwrap_or(1.414);
                         let thumb_size =
@@ -1528,6 +1539,18 @@ impl PdfEditorApp {
         if let Some(target_p) = clicked_page {
             if self.commit_active_draft_if_any() {
                 self.current_page = target_p;
+                let (pw, ph) = self
+                    .page_specs
+                    .get(target_p as usize)
+                    .copied()
+                    .map(ViewportState::display_dimensions_pt)
+                    .unwrap_or((595.0, 842.0));
+                let rendered_w = (pw * self.viewport.zoom) as f32;
+                self.viewport.pan_offset = egui::vec2(
+                    ((self.last_canvas_size.x - rendered_w) * 0.5).max(20.0),
+                    58.0,
+                );
+                self.viewport.clamp_pan(self.last_canvas_size, pw, ph);
                 self.schedule_visible_page_jobs();
             }
         }
@@ -1638,7 +1661,7 @@ impl PdfEditorApp {
 
                     ui.add_space(14.0);
                     ui.label(
-                        egui::RichText::new("🔒 所有处理均在本机离线完成 · 支持拖拽 PDF 到此窗口")
+                        egui::RichText::new("● 所有处理均在本机离线完成 · 支持直接拖拽 PDF 到此窗口")
                             .size(12.5)
                             .color(self.tokens.text_muted),
                     );
@@ -1692,28 +1715,27 @@ impl PdfEditorApp {
     }
 
     fn render_floating_tool_pill(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
-        let pill_w = 276.0f32;
-        let pos = egui::pos2(
-            canvas_rect.center().x - pill_w * 0.5,
-            canvas_rect.min.y + 12.0,
-        );
+        let pos = egui::pos2(canvas_rect.center().x, canvas_rect.min.y + 10.0);
         let pill_frame = egui::Frame::NONE
             .fill(self.tokens.surface_elevated)
             .stroke(egui::Stroke::new(1.0, self.tokens.hairline_border))
             .corner_radius(egui::CornerRadius::same(18))
-            .inner_margin(egui::Margin::symmetric(10, 5))
+            .inner_margin(egui::Margin::symmetric(8, 5))
             .shadow(egui::Shadow {
                 offset: [0, 3],
                 blur: 12,
                 spread: 0,
-                color: egui::Color32::from_black_alpha(if self.tokens.is_dark { 95 } else { 28 }),
+                color: egui::Color32::from_black_alpha(if self.tokens.is_dark { 95 } else { 32 }),
             });
 
         egui::Area::new(egui::Id::unique("pdf_three_tool_pill"))
+            .pivot(egui::Align2::CENTER_TOP)
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 pill_frame.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().interact_size = egui::vec2(30.0, 28.0);
                     ui.horizontal(|ui| {
                         for tool in [
                             ActiveTool::Edit,
@@ -1721,16 +1743,27 @@ impl PdfEditorApp {
                             ActiveTool::HandPan,
                         ] {
                             let selected = self.active_tool == tool;
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    egui::RichText::new(format!("  {}  ", tool.label()))
-                                        .size(13.5)
-                                        .strong(),
-                                )
-                                .on_hover_text(tool.tooltip())
-                                .clicked()
-                            {
+                            let txt_color = if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                self.tokens.text_primary
+                            };
+                            let fill_color = if selected {
+                                self.tokens.vector_accent
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(format!("  {}  ", tool.label()))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(txt_color),
+                            )
+                            .fill(fill_color)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(14));
+
+                            if ui.add(btn).on_hover_text(tool.tooltip()).clicked() {
                                 if tool != ActiveTool::Edit {
                                     if self.commit_active_draft_if_any() {
                                         self.active_tool = tool;
@@ -1749,7 +1782,11 @@ impl PdfEditorApp {
                                 "模式：识别改字"
                             };
                             if ui
-                                .button(egui::RichText::new(mode_lbl).size(12.5))
+                                .button(
+                                    egui::RichText::new(mode_lbl)
+                                        .size(12.5)
+                                        .color(self.tokens.text_primary),
+                                )
                                 .on_hover_text("点击切换框选后的动作：离线 OCR 识别并改字，或直接智能修复底纹擦除")
                                 .clicked()
                             {
@@ -1770,9 +1807,9 @@ impl PdfEditorApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("单击文字即可直接编辑 · 拖动边框可调整段落宽度")
+                                    egui::RichText::new("单击文字直接编辑 · 按住页面空白处可直接拖动文档")
                                         .size(12.0)
-                                        .color(self.tokens.text_muted),
+                                        .color(self.tokens.text_primary),
                                 );
                                 if ui.small_button("知道了").clicked() {
                                     self.prefs.dismissed_first_open_hint = true;
@@ -2012,7 +2049,14 @@ impl eframe::App for PdfEditorApp {
                 AppShortcut::Undo => self.perform_undo(),
                 AppShortcut::Redo => self.perform_redo(),
                 AppShortcut::ActualSizeZoom => {
-                    self.viewport.zoom = 1.0;
+                    let (pw, ph) = self
+                        .page_specs
+                        .get(self.current_page as usize)
+                        .copied()
+                        .map(ViewportState::display_dimensions_pt)
+                        .unwrap_or((595.0, 842.0));
+                    self.viewport
+                        .set_zoom_around_center(1.0, self.last_canvas_size, pw, ph);
                     self.schedule_visible_page_jobs();
                 }
                 AppShortcut::CompareOriginalHold(active) => {
@@ -2036,6 +2080,25 @@ impl eframe::App for PdfEditorApp {
                     self.render_welcome_screen(ui);
                 } else {
                     let canvas_rect = ui.available_rect_before_wrap();
+                    self.last_canvas_size = canvas_rect.size();
+                    let box_spec = self
+                        .page_specs
+                        .get(self.current_page as usize)
+                        .copied()
+                        .unwrap_or(PageBoxSpec {
+                            media_box: RectPt::new(0.0, 0.0, 595.0, 842.0),
+                            crop_box: None,
+                            rotation: PageRotation::Deg0,
+                            user_unit: 1.0,
+                        });
+                    if self.viewport.needs_initial_fit
+                        && canvas_rect.width() > 80.0
+                        && canvas_rect.height() > 80.0
+                    {
+                        let (pw, ph) = ViewportState::display_dimensions_pt(box_spec);
+                        self.viewport
+                            .fit_page_in_canvas(canvas_rect.size(), pw, ph);
+                    }
                     let ppp = ui.ctx().pixels_per_point();
                     let target_dpi = self.current_dpi_bucket(ppp);
                     let rev = self.session.as_ref().unwrap().current_revision();
@@ -2094,17 +2157,6 @@ impl eframe::App for PdfEditorApp {
                         .as_ref()
                         .filter(|(_, r, _)| *r == rev)
                         .map(|(bid, _, t)| (*bid, t));
-
-                    let box_spec = self
-                        .page_specs
-                        .get(self.current_page as usize)
-                        .copied()
-                        .unwrap_or(PageBoxSpec {
-                            media_box: RectPt::new(0.0, 0.0, 595.0, 842.0),
-                            crop_box: None,
-                            rotation: PageRotation::Deg0,
-                            user_unit: 1.0,
-                        });
 
                     let canvas_events = {
                         let sess_mut = self.session.as_mut().unwrap();
@@ -2865,6 +2917,37 @@ mod tests {
         assert!(
             app.session.as_ref().unwrap().is_dirty(),
             "R3-M2 failure: undoing past durable Revision 1 back to Revision 0 MUST be dirty vs disk!"
+        );
+    }
+
+    #[test]
+    fn test_ui_light_theme_contrast_and_viewport_never_clips_left() {
+        // 1. Light Mode `.strong()` text color MUST be dark slate (never `#FFFFFF` white-on-white!)
+        let ctx = egui::Context::default();
+        let light_tokens = apply_modern_theme(&ctx, ThemePreference::Light);
+        assert!(!light_tokens.is_dark);
+        let strong_col = ctx.global_style().visuals.strong_text_color();
+        assert!(
+            (strong_col.r() as u16) < 80
+                && (strong_col.g() as u16) < 80
+                && (strong_col.b() as u16) < 100,
+            "Light Mode bug: strong_text_color() was {:?} (white-on-white invisible buttons/labels!)",
+            strong_col
+        );
+
+        // 2. Viewport: zooming in around right side and then zooming back out to 52% MUST NOT leave
+        // `pan_offset.x < 0` clipping half the page behind the left thumbnail panel!
+        let mut vp = ViewportState::default();
+        let canvas_size = egui::vec2(2380.0, 1300.0);
+        vp.fit_page_width(canvas_size, 595.0);
+        vp.zoom_around_screen_point(2.4, egui::pos2(1100.0, 600.0));
+        // Now user zooms back out to 52% via toolbar `-` / zoom setter
+        vp.zoom = 0.52;
+        vp.clamp_pan(canvas_size, 595.0, 842.0);
+        assert!(
+            vp.pan_offset.x >= 16.0,
+            "Viewport bug: page at 52% zoom had negative pan_offset.x={} (clipped behind left sidebar!)",
+            vp.pan_offset.x
         );
     }
 }

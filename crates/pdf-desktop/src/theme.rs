@@ -185,10 +185,17 @@ pub fn apply_modern_theme(ctx: &egui::Context, pref: ThemePreference) -> ThemeTo
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.4, tokens.text_primary);
         visuals.widgets.hovered.corner_radius = radius_ctrl;
 
-        visuals.widgets.active.bg_fill = tokens.vector_accent;
-        visuals.widgets.active.weak_bg_fill = tokens.vector_accent;
+        let active_bg = if is_dark {
+            egui::Color32::from_rgb(0x1E, 0x3A, 0x8A)
+        } else {
+            egui::Color32::from_rgb(0xDB, 0xEA, 0xFE)
+        };
+        visuals.widgets.active.bg_fill = active_bg;
+        visuals.widgets.active.weak_bg_fill = active_bg;
         visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, tokens.vector_accent);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+        // Critical: `Visuals::strong_text_color()` falls back to `widgets.active.fg_stroke.color`!
+        // Keep `fg_stroke` set to `tokens.text_primary` so `.strong()` text is crisp dark slate in Light Mode!
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, tokens.text_primary);
         visuals.widgets.active.corner_radius = radius_ctrl;
 
         visuals.widgets.open.bg_fill = hover_bg;
@@ -198,11 +205,18 @@ pub fn apply_modern_theme(ctx: &egui::Context, pref: ThemePreference) -> ThemeTo
         visuals.widgets.open.corner_radius = radius_ctrl;
 
         visuals.selection.bg_fill = if is_dark {
-            egui::Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 110)
+            egui::Color32::from_rgb(0x1D, 0x4E, 0xD8)
         } else {
-            egui::Color32::from_rgba_unmultiplied(0x25, 0x63, 0xEB, 80)
+            egui::Color32::from_rgb(0xDB, 0xEA, 0xFE)
         };
-        visuals.selection.stroke = egui::Stroke::new(1.5, tokens.vector_accent);
+        visuals.selection.stroke = egui::Stroke::new(
+            1.5,
+            if is_dark {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_rgb(0x1E, 0x40, 0xAF)
+            },
+        );
 
         style.visuals = visuals;
         style.animation_time = 0.10;

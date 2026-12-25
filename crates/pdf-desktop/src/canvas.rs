@@ -30,6 +30,8 @@ pub struct CanvasUiState {
     pub toolbar_anchor: Option<FloatingToolbarAnchor>,
     pub resize_drag: Option<ActiveResizeDrag>,
     pub text_drag_selecting: bool,
+    pub canvas_pan_dragging: bool,
+    pub pan_drag_distance_px: f32,
     pub marquee_start_page: Option<PagePoint>,
     pub marquee_current_page: Option<PagePoint>,
     pub region_erase_only_mode: bool,
@@ -92,6 +94,12 @@ pub fn render_document_canvas(
     painter.rect_filled(canvas_rect, egui::CornerRadius::ZERO, c.tokens.canvas_backdrop);
 
     let ppp = ui.ctx().pixels_per_point();
+    let (pw_pt, ph_pt) = ViewportState::display_dimensions_pt(c.page_box_spec);
+    if c.viewport.needs_initial_fit && canvas_rect.width() > 80.0 && canvas_rect.height() > 80.0 {
+        c.viewport
+            .fit_page_in_canvas(canvas_rect.size(), pw_pt, ph_pt);
+    }
+
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
     let pointer_delta = ui.input(|i| i.pointer.delta());
     if pointer_delta.length_sq() > 0.25 {
@@ -111,13 +119,23 @@ pub fn render_document_canvas(
         });
 
         if (zoom_delta - 1.0).abs() > 1e-3 {
-            let anchor = pointer_pos.unwrap_or(canvas_rect.center()) - canvas_rect.min.to_vec2();
+            let anchor = egui::pos2(
+                pointer_pos.unwrap_or(canvas_rect.center()).x - canvas_rect.min.x,
+                pointer_pos.unwrap_or(canvas_rect.center()).y - canvas_rect.min.y,
+            );
             c.viewport
                 .zoom_around_screen_point(zoom_delta as f64, anchor);
+            c.viewport.needs_initial_fit = false;
         } else if (modifiers.ctrl || modifiers.command) && scroll_delta.y.abs() > 0.1 {
             let factor = (scroll_delta.y as f64 * 0.0018).exp();
-            let anchor = pointer_pos.unwrap_or(canvas_rect.center()) - canvas_rect.min.to_vec2();
+            let anchor = egui::pos2(
+                pointer_pos.unwrap_or(canvas_rect.center()).x - canvas_rect.min.x,
+                pointer_pos.unwrap_or(canvas_rect.center()).y - canvas_rect.min.y,
+            );
             c.viewport.zoom_around_screen_point(factor, anchor);
+            c.viewport.needs_initial_fit = false;
+        } else if modifiers.shift && scroll_delta.y.abs() > 0.1 && scroll_delta.x.abs() < 0.1 {
+            c.viewport.pan_offset.x += scroll_delta.y;
         } else if scroll_delta.length_sq() > 0.1 {
             c.viewport.pan_offset += scroll_delta;
         }
@@ -137,10 +155,11 @@ pub fn render_document_canvas(
         }
     }
 
+    c.viewport.clamp_pan(canvas_rect.size(), pw_pt, ph_pt);
+
     let xform = c
         .viewport
         .build_page_transform(canvas_rect.min, c.page_box_spec, ppp);
-    let (pw_pt, ph_pt) = xform.page_dimensions_pt();
     let page_screen_rect =
         ViewportState::page_rect_to_screen(&xform, RectPt::new(0.0, 0.0, pw_pt, ph_pt));
 
@@ -238,18 +257,58 @@ pub fn render_document_canvas(
         });
 
         if !pointer_captured_by_handle && !pointer_in_toolbar {
-            if resp.triple_clicked() && c.editor.is_active() {
-                c.editor.select_all_paragraph();
-            } else if resp.double_clicked() {
+            let inside_active_editor = pointer_pos.is_some_and(|pos| {
+                c.editor.is_active()
+                    && c.editor.page_index == c.page_index
+                    && c.editor
+                        .draft_geometry
+                        .page_bounds()
+                        .expand(4.0)
+                        .contains(ViewportState::screen_pos_to_page(&xform, pos))
+            });
+
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                if inside_active_editor {
+                    if let Some(pos) = pointer_pos {
+                        let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        c.editor.place_caret_from_page_point(pt, shift);
+                        c.state.text_drag_selecting = true;
+                        c.state.canvas_pan_dragging = false;
+                        c.state.pan_drag_distance_px = 0.0;
+                    }
+                } else {
+                    // Direct drag-to-pan anywhere on the document or canvas backdrop when not
+                    // drag-selecting inside an active text box!
+                    c.state.canvas_pan_dragging = true;
+                    c.state.text_drag_selecting = false;
+                    c.state.pan_drag_distance_px = 0.0;
+                }
+            }
+
+            if c.state.canvas_pan_dragging && resp.dragged_by(egui::PointerButton::Primary) {
+                let d = resp.drag_delta();
+                c.state.pan_drag_distance_px += d.length();
+                c.viewport.pan_offset += d;
+                c.viewport.clamp_pan(canvas_rect.size(), pw_pt, ph_pt);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+
+            if c.state.text_drag_selecting && resp.dragged_by(egui::PointerButton::Primary) {
                 if let Some(pos) = pointer_pos {
                     let pt = ViewportState::screen_pos_to_page(&xform, pos);
-                    if c.editor.is_active()
-                        && c.editor
-                            .draft_geometry
-                            .page_bounds()
-                            .expand(4.0)
-                            .contains(pt)
-                    {
+                    c.editor.place_caret_from_page_point(pt, true);
+                }
+            }
+
+            let finished_pan_drag = c.state.canvas_pan_dragging && c.state.pan_drag_distance_px > 4.0;
+
+            if resp.triple_clicked() && c.editor.is_active() {
+                c.editor.select_all_paragraph();
+            } else if resp.double_clicked() && !finished_pan_drag {
+                if let Some(pos) = pointer_pos {
+                    let pt = ViewportState::screen_pos_to_page(&xform, pos);
+                    if inside_active_editor {
                         c.editor.select_word_at_caret();
                     } else if c.state.hovered_block.is_none()
                         && RectPt::new(0.0, 0.0, pw_pt, ph_pt).contains(pt)
@@ -282,24 +341,13 @@ pub fn render_document_canvas(
                         }
                     }
                 }
-            } else if resp.clicked_by(egui::PointerButton::Primary)
-                || resp.drag_started_by(egui::PointerButton::Primary)
-            {
+            } else if resp.clicked_by(egui::PointerButton::Primary) && !finished_pan_drag {
                 if let Some(pos) = pointer_pos {
                     let pt = ViewportState::screen_pos_to_page(&xform, pos);
                     let shift = ui.input(|i| i.modifiers.shift);
 
-                    if c.editor.is_active()
-                        && c.editor.page_index == c.page_index
-                        && c.editor
-                            .draft_geometry
-                            .page_bounds()
-                            .expand(3.0)
-                            .contains(pt)
-                    {
+                    if inside_active_editor {
                         c.editor.place_caret_from_page_point(pt, shift);
-                        c.state.text_drag_selecting =
-                            resp.drag_started_by(egui::PointerButton::Primary);
                     } else if let Some(target_id) = c.state.hovered_block {
                         let cap = c.session.block(target_id).map(|b| b.capability);
                         match cap {
@@ -333,8 +381,6 @@ pub fn render_document_canvas(
                                         });
                                         c.state.toolbar_anchor = None;
                                         c.editor.place_caret_from_page_point(pt, false);
-                                        c.state.text_drag_selecting =
-                                            resp.drag_started_by(egui::PointerButton::Primary);
                                     }
                                 } else if !c.editor.is_active() {
                                     c.editor.begin_editing(c.session, target_id, c.catalog);
@@ -348,8 +394,6 @@ pub fn render_document_canvas(
                                     });
                                     c.state.toolbar_anchor = None;
                                     c.editor.place_caret_from_page_point(pt, false);
-                                    c.state.text_drag_selecting =
-                                        resp.drag_started_by(egui::PointerButton::Primary);
                                 }
                             }
                             Some(EditCapability::ManualRegionOnly) => {
@@ -383,14 +427,10 @@ pub fn render_document_canvas(
                 }
             }
 
-            if c.state.text_drag_selecting && resp.dragged_by(egui::PointerButton::Primary) {
-                if let Some(pos) = pointer_pos {
-                    let pt = ViewportState::screen_pos_to_page(&xform, pos);
-                    c.editor.place_caret_from_page_point(pt, true);
-                }
-            }
-            if resp.drag_stopped() {
+            if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
                 c.state.text_drag_selecting = false;
+                c.state.canvas_pan_dragging = false;
+                c.state.pan_drag_distance_px = 0.0;
             }
         }
     }
@@ -534,7 +574,30 @@ pub fn render_document_canvas(
         return events;
     }
 
-    // 5. Paint hover outline & pre-warm hover clean surface without overwriting active block's clean surface!
+    // 5. Paint subtle discoverable editable-region guides, hover outline & pre-warm hover clean surface!
+    if !c.viewport.comparing_original && !c.editor.actively_typing {
+        for blk in c.session.blocks_on_page(c.page_index) {
+            if Some(blk.id) == c.editor.active_block
+                || Some(blk.id) == c.state.hovered_block
+                || !blk.capability.is_directly_editable()
+            {
+                continue;
+            }
+            let r_scr = ViewportState::page_rect_to_screen(&xform, blk.geometry.page_bounds());
+            let guide_col = if blk.capability == EditCapability::ScanEditable {
+                c.tokens.scan_accent.gamma_multiply(0.28)
+            } else {
+                c.tokens.vector_accent.gamma_multiply(0.16)
+            };
+            painter.rect_stroke(
+                r_scr.expand(1.5),
+                egui::CornerRadius::same(2),
+                egui::Stroke::new(0.8, guide_col),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+
     if let Some(hid) = c.state.hovered_block {
         if Some(hid) != c.editor.active_block {
             if let Some(blk) = c.session.block(hid) {
@@ -549,13 +612,18 @@ pub fn render_document_canvas(
                         (c.tokens.text_muted, egui::CursorIcon::NotAllowed)
                     }
                 };
-                if resp.hovered() && c.state.resize_drag.is_none() {
+                if resp.hovered() && c.state.resize_drag.is_none() && !c.state.canvas_pan_dragging {
                     ui.ctx().set_cursor_icon(cursor);
                 }
+                painter.rect_filled(
+                    r_scr.expand(2.0),
+                    egui::CornerRadius::same(3),
+                    color.gamma_multiply(0.08),
+                );
                 painter.rect_stroke(
                     r_scr.expand(2.0),
                     egui::CornerRadius::same(3),
-                    egui::Stroke::new(1.0, color.gamma_multiply(0.65)),
+                    egui::Stroke::new(1.3, color.gamma_multiply(0.85)),
                     egui::StrokeKind::Outside,
                 );
                 if blk.capability.is_directly_editable() && c.state.prewarmed_block != Some(hid) {
@@ -567,6 +635,13 @@ pub fn render_document_canvas(
                 }
             }
         }
+    } else if resp.hovered()
+        && !is_panning_mode
+        && c.state.resize_drag.is_none()
+        && !c.state.canvas_pan_dragging
+        && !c.editor.is_active()
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
     // 6. Process Keyboard & Chinese IME Events for Active `ParagraphEditingSession`
@@ -691,9 +766,9 @@ pub fn render_document_canvas(
         }
 
         let tb_size = if c.editor.engine == BlockEngineKind::ScannedImage {
-            egui::vec2(620.0, 42.0)
+            egui::vec2(850.0, 44.0)
         } else {
-            egui::vec2(510.0, 40.0)
+            egui::vec2(690.0, 44.0)
         };
         let anchor = c.state.toolbar_anchor.get_or_insert_with(|| {
             FloatingToolbarAnchor::compute_initial(frame_screen, canvas_rect, tb_size)

@@ -72,6 +72,7 @@ enum AsyncSaveMessage {
         expected_revision: RevisionId,
         path: PathBuf,
         result: Result<SaveOutcome, String>,
+        durable_fallback: Option<SaveOutcome>,
         close_after: bool,
         open_after: Option<PendingOpenRequest>,
     },
@@ -716,6 +717,7 @@ impl PdfEditorApp {
                     expected_revision,
                     path,
                     result,
+                    durable_fallback,
                     close_after,
                     open_after,
                 } => match result {
@@ -772,6 +774,22 @@ impl PdfEditorApp {
                         }
                     }
                     Err(err) => {
+                        // R3-M2: If an earlier coalesced revision wrote durably to disk before a later
+                        // revision failed, advance saved_revision & file_baseline to match disk truth!
+                        if let Some(durable) = durable_fallback {
+                            let matches_active = self
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.doc_id == doc_id && durable.doc_id == doc_id);
+                            if matches_active && durable.request_seq > self.latest_applied_save_seq {
+                                self.latest_applied_save_seq = durable.request_seq;
+                                if let Some(sess) = &mut self.session {
+                                    sess.mark_saved(durable.saved_revision);
+                                    self.current_file_path = Some(path.clone());
+                                    self.file_baseline = Some(durable.new_fingerprint);
+                                }
+                            }
+                        }
                         self.status_banner = Some(format!("⚠ 保存失败：{err}"));
                         self.show_close_modal = false;
                     }
@@ -1047,12 +1065,18 @@ impl PdfEditorApp {
             let res = coord
                 .save_session_with_seq(req_seq, sess_snapshot, &dest, baseline)
                 .map_err(|e| e.to_string());
+            let durable_fallback = if res.is_err() {
+                coord.latest_durable_outcome(&dest)
+            } else {
+                None
+            };
             let _ = tx.send(AsyncSaveMessage::Completed {
                 doc_id,
                 request_seq: req_seq,
                 expected_revision,
                 path: dest,
                 result: res,
+                durable_fallback,
                 close_after,
                 open_after,
             });
@@ -2602,6 +2626,7 @@ mod tests {
                 },
                 bytes_written: 1024,
             }),
+            durable_fallback: None,
             close_after: false,
             open_after: Some(PendingOpenRequest::MemoryBytes {
                 display_name: "DocB.pdf".into(),
@@ -2705,6 +2730,141 @@ mod tests {
         assert_eq!(
             app.session.as_ref().unwrap().blocks_on_page(0).len(),
             blocks_before_ocr_fail
+        );
+    }
+
+    #[test]
+    fn test_r3_windows_winit_empty_preedit_before_commit_and_durable_save_fallback() {
+        let mut app = PdfEditorApp::new_headless();
+        let elec = crate::samples::generate_electronic_contract_sample(&mut app.catalog);
+        app.open_pdf_bytes("WinIme.pdf".into(), None, elec, None)
+            .unwrap();
+
+        let blocks: Vec<_> = app
+            .session
+            .as_ref()
+            .unwrap()
+            .blocks_on_page(0)
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        let (bid_a, bid_b) = (blocks[0], blocks[1]);
+
+        // 1. R3-B1: Exact Windows `winit-0.30.13` sequence:
+        // Preedit("zhongguo") -> click Block B (`SwitchToBlock`) -> Preedit("") -> Commit("中国")!
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_a, &mut app.catalog);
+        app.editor.handle_ime_event(
+            &egui::ImeEvent::Preedit {
+                text: "zhongguo".to_string(),
+                active_range_chars: Some(0..8),
+            },
+            &mut app.catalog,
+        );
+        app.editor.pending_ime_transition =
+            Some(crate::paragraph_editor::PendingImeTransition::SwitchToBlock {
+                block_id: bid_b,
+                caret_pt: pdf_core::geometry::PagePoint::new(80.0, 120.0),
+            });
+
+        // Windows sends `Preedit("", None)` BEFORE `Commit("中国")`!
+        app.editor.handle_ime_event(
+            &egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            },
+            &mut app.catalog,
+        );
+        assert_eq!(
+            app.editor.take_ready_ime_transition(),
+            None,
+            "R3-B1 failure: Windows empty Preedit(\"\") prematurely fired pending transition before Commit(\"中国\")!"
+        );
+
+        // Next event (or next frame): Windows sends `Commit("中国")`!
+        app.editor
+            .handle_ime_event(&egui::ImeEvent::Commit("中国".to_string()), &mut app.catalog);
+        let ready = app.editor.take_ready_ime_transition();
+        assert_eq!(
+            ready,
+            Some(crate::paragraph_editor::PendingImeTransition::SwitchToBlock {
+                block_id: bid_b,
+                caret_pt: pdf_core::geometry::PagePoint::new(80.0, 120.0),
+            }),
+            "R3-B1 failure: Commit(\"中国\") did not release pending SwitchToBlock transition!"
+        );
+        // Execute the switch: commit Block A, then begin editing Block B
+        app.editor.commit_to_document(app.session.as_mut().unwrap());
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_b, &mut app.catalog);
+        assert!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .block(bid_a)
+                .unwrap()
+                .current
+                .plain_text()
+                .contains("中国"),
+            "R3-B1 failure: committed IME candidate '中国' was lost from Block A!"
+        );
+        assert!(
+            !app.editor.draft_plain_text().contains("中国"),
+            "R3-B1 failure: committed IME candidate '中国' leaked into Block B!"
+        );
+        app.editor.cancel_draft();
+
+        // 2. R3-M2: When Revision 1 succeeded durably (`durable_fallback = Some(Rev 1)`) and a coalesced
+        // Revision 2 save failed, desktop MUST mark Revision 1 as the saved baseline (so Rev 2 stays dirty,
+        // Undoing once to Rev 1 becomes clean, and Undoing again to Rev 0 becomes dirty vs disk)!
+        let rev1_on_disk = app.session.as_ref().unwrap().current_revision();
+        assert_eq!(rev1_on_disk, RevisionId(1));
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), bid_b, &mut app.catalog);
+        app.editor
+            .handle_text_insert("第二版落盘失败\u{10FFFD}", 1.0, &mut app.catalog);
+        let rev2_failed = app
+            .editor
+            .commit_to_document(app.session.as_mut().unwrap())
+            .unwrap();
+        assert_eq!(rev2_failed, RevisionId(2));
+
+        let doc_id = app.session.as_ref().unwrap().doc_id;
+        let ctx = egui::Context::default();
+        let _ = app.save_tx.send(AsyncSaveMessage::Completed {
+            doc_id,
+            request_seq: 2,
+            expected_revision: rev2_failed,
+            path: PathBuf::from("WinIme.pdf"),
+            result: Err("Font coverage unavailable".to_string()),
+            durable_fallback: Some(SaveOutcome {
+                doc_id,
+                request_seq: 1,
+                saved_revision: rev1_on_disk,
+                new_fingerprint: FileFingerprint {
+                    len: 4096,
+                    modified: None,
+                },
+                bytes_written: 4096,
+            }),
+            close_after: false,
+            open_after: None,
+        });
+        app.poll_worker_results(&ctx);
+
+        assert!(
+            app.session.as_ref().unwrap().is_dirty(),
+            "R3-M2 failure: failed Revision 2 must still be dirty relative to durable Revision 1!"
+        );
+        app.session.as_mut().unwrap().undo();
+        assert!(
+            !app.session.as_ref().unwrap().is_dirty(),
+            "R3-M2 failure: undoing back to durable Revision 1 should be clean!"
+        );
+        app.session.as_mut().unwrap().undo();
+        assert!(
+            app.session.as_ref().unwrap().is_dirty(),
+            "R3-M2 failure: undoing past durable Revision 1 back to Revision 0 MUST be dirty vs disk!"
         );
     }
 }

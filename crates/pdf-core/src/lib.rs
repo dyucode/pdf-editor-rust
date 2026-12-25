@@ -12,6 +12,8 @@ pub enum PdfCoreError {
     Parse(String),
     #[error("Typography error: {0}")]
     Typography(String),
+    #[error("Font coverage unavailable: {0}")]
+    FontUnavailable(String),
     #[error("OCR / Scan error: {0}")]
     Scan(String),
     #[error("Render error: {0}")]

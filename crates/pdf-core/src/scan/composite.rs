@@ -320,6 +320,9 @@ pub fn render_scan_edits_preview_from_source(
     working
 }
 
+/// Selects `/DeviceRGB` whenever any pixel in `sub` has adjacent-channel difference `> 2`
+/// (`|R-G| > 2 || |G-B| > 2`) or overlaps a non-gray image XObject; uses `/DeviceGray` only for
+/// strictly neutral patches overlapping `/DeviceGray` scan images (fixes R2-M8 & R3-N2).
 fn select_patch_colorspace(
     doc: &Document,
     page_index: u32,
@@ -366,6 +369,19 @@ pub fn composite_scan_edits_onto_page(
 ) -> Result<()> {
     if blocks_in_z_order.is_empty() {
         return Ok(());
+    }
+    // R3-B2: Reject scan compositing if any replacement layout has unresolved missing characters!
+    for (blk, lay_opt) in blocks_in_z_order {
+        if blk.current != BlockContent::Deleted {
+            if let Some(lay) = lay_opt {
+                if !lay.missing_characters.is_empty() {
+                    return Err(PdfCoreError::FontUnavailable(format!(
+                        "扫描替换文本包含当前可用字体缺失的字符：{:?}",
+                        lay.missing_characters
+                    )));
+                }
+            }
+        }
     }
 
     let page_id = resolve_page_object_id(doc, page_index)?;

@@ -127,6 +127,18 @@ fn has_cjk(text: &str) -> bool {
 }
 
 impl FontCatalog {
+    /// Creates an isolated empty `FontCatalog` with zero OS fonts loaded (deterministic for missing-glyph tests).
+    pub fn empty() -> Self {
+        let db = fontdb::Database::new();
+        let font_system = FontSystem::new_with_locale_and_db("zh-CN".to_string(), db);
+        Self {
+            font_system,
+            faces: HashMap::new(),
+            by_fontdb_id: HashMap::new(),
+            ordered_keys: Vec::new(),
+        }
+    }
+
     pub fn load_essential_system_fonts(extra_dir: Option<&Path>) -> Self {
         let mut db = fontdb::Database::new();
         let mut files = candidate_system_font_paths();
@@ -324,6 +336,18 @@ impl FontCatalog {
         italic: bool,
         sample_text: &str,
     ) -> FontMatchResult {
+        if self.ordered_keys.is_empty() {
+            return FontMatchResult {
+                face_key: FontFaceKey {
+                    source_hash: [0u8; 32],
+                    face_index: 0,
+                },
+                family_name: pdf_postscript_or_family.to_string(),
+                display_label: pdf_postscript_or_family.to_string(),
+                quality: FontMatchQuality::ApproximateSubstitution,
+                confidence: 0.0,
+            };
+        }
         let clean = strip_subset_prefix(pdf_postscript_or_family)
             .to_ascii_lowercase()
             .replace(['-', '_', ' '], "");

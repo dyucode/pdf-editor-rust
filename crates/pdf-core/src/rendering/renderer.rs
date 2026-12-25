@@ -96,6 +96,10 @@ pub fn open_pdf_session(
     Ok((session, page_count, was_unlocked))
 }
 
+/// Maximum full-page raster pixel budget (`12,582,912` px = `48 MiB` RGBA), allowing full 360 DPI
+/// on A4 while preventing multi-GiB OOM allocations on 200-inch poster or `/UserUnit` pages (fixes R3-M3).
+const MAX_FULL_PAGE_PIXELS: f64 = (48 * 1024 * 1024 / 4) as f64;
+
 /// Worker-local renderer wrapping pure-Rust `hayro` (`RenderCache` stays strictly call/thread-local).
 pub struct PageRenderer;
 
@@ -108,7 +112,11 @@ impl PageRenderer {
             .get(page_index as usize)
             .ok_or_else(|| PdfCoreError::Render(format!("Page {page_index} out of bounds")))?;
 
-        let scale = (dpi / 72.0).clamp(0.15, 8.5);
+        let (pw, ph) = page.render_dimensions();
+        let page_area = (pw as f64).max(1.0) * (ph as f64).max(1.0);
+        let max_budget_scale = (MAX_FULL_PAGE_PIXELS / page_area).sqrt();
+        let desired_scale = (dpi as f64 / 72.0).clamp(0.001, 8.5);
+        let scale = (desired_scale.min(max_budget_scale) as f32).max(0.001);
         let cache = RenderCache::new();
         let interp_settings = InterpreterSettings::default();
         let render_settings = RenderSettings::default();

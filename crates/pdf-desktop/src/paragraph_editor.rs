@@ -78,6 +78,7 @@ pub struct ParagraphEditingSession {
     pub ocr_confidence: Option<f32>,
     pub font_match: Option<FontMatchResult>,
     pub pending_ime_transition: Option<PendingImeTransition>,
+    ime_commit_resolved_pending: bool,
     source_original_quads: Option<Vec<(String, RectPt)>>,
     layout_generation: u64,
     cached_plain_text: String,
@@ -111,6 +112,7 @@ impl Default for ParagraphEditingSession {
             ocr_confidence: None,
             font_match: None,
             pending_ime_transition: None,
+            ime_commit_resolved_pending: false,
             source_original_quads: None,
             layout_generation: 0,
             cached_plain_text: String::new(),
@@ -163,6 +165,7 @@ impl ParagraphEditingSession {
         self.ocr_confidence = None;
         self.font_match = Some(matched);
         self.pending_ime_transition = None;
+        self.ime_commit_resolved_pending = false;
         self.source_original_quads = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -271,6 +274,7 @@ impl ParagraphEditingSession {
         self.ocr_confidence = ocr_conf;
         self.font_match = Some(matched);
         self.pending_ime_transition = None;
+        self.ime_commit_resolved_pending = false;
         self.source_original_quads = orig_quads;
 
         self.undo_stack.clear();
@@ -298,7 +302,10 @@ impl ParagraphEditingSession {
     }
 
     pub fn take_ready_ime_transition(&mut self) -> Option<PendingImeTransition> {
-        if !self.ime.is_composing() {
+        // R3-B1: Only release a queued transition AFTER an actual `ImeEvent::Commit` has resolved
+        // the composition — NEVER on Windows winit's preceding `ImeEvent::Preedit { text: "", .. }`!
+        if self.ime_commit_resolved_pending && !self.ime.is_composing() {
+            self.ime_commit_resolved_pending = false;
             self.pending_ime_transition.take()
         } else {
             None
@@ -693,6 +700,9 @@ impl ParagraphEditingSession {
                 active_range_chars,
             } => {
                 self.actively_typing = true;
+                if !text.is_empty() {
+                    self.ime_commit_resolved_pending = false;
+                }
                 self.ime.preedit = text.clone();
                 self.ime.active_range_chars = active_range_chars.clone();
                 self.phase = if text.is_empty() {
@@ -716,6 +726,9 @@ impl ParagraphEditingSession {
                     self.rebuild_layout(catalog);
                     self.caret_byte = (start + committed.len()).min(self.cached_plain_text.len());
                     self.selection_anchor_byte = None;
+                }
+                if self.pending_ime_transition.is_some() {
+                    self.ime_commit_resolved_pending = true;
                 }
             }
             egui::ImeEvent::DeleteSurrounding {
@@ -841,6 +854,7 @@ impl ParagraphEditingSession {
                 self.ime.clear();
                 self.ime.interrupt_next_frame = true;
                 self.pending_ime_transition = None;
+                self.ime_commit_resolved_pending = false;
                 self.phase = EditorSessionPhase::Editing;
                 return None;
             }

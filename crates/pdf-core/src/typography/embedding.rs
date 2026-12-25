@@ -260,9 +260,9 @@ pub fn embed_shaped_paragraph(
     geometry: &ParagraphGeometry,
     viewport: &PageViewportTransform,
 ) -> Result<EmbeddedParagraphOps> {
-    // R2-M1: Refuse to silently export tofu/spaces when any non-control character lacked font coverage!
+    // R2-M1 / R3-B2: Refuse to silently export tofu/spaces when any non-control character lacked font coverage!
     if !layout.missing_characters.is_empty() {
-        return Err(PdfCoreError::Typography(format!(
+        return Err(PdfCoreError::FontUnavailable(format!(
             "当前可用字体缺少以下字符的字形轮廓：{:?}，请安装或切换包含该字符的字体后再保存",
             layout.missing_characters
         )));
@@ -817,8 +817,9 @@ mod tests {
 
         // 1. R2-M1: Unassigned Plane-2 / Private-Use character not present in any font MUST NOT
         // silently export as space ' ' or arbitrary GID 1!
+        let mut empty_catalog = FontCatalog::empty();
         let missing_spans = vec![RichSpan {
-            text: "姓名：\u{F8FE}".to_string(),
+            text: "姓名：生僻字测试".to_string(),
             font_family: "SimSun".to_string(),
             font_size_pt: 12.0,
             color: ColorRgba::BLACK,
@@ -827,7 +828,7 @@ mod tests {
         }];
         let geom = ParagraphGeometry::from_page_rect(RectPt::new(60.0, 100.0, 300.0, 140.0));
         let lay_missing = shape_paragraph(
-            &mut catalog,
+            &mut empty_catalog,
             &missing_spans,
             geom.local_bounds,
             1.35,
@@ -858,10 +859,10 @@ mod tests {
             pixels_per_point: 1.0,
         };
         let embed_res =
-            embed_shaped_paragraph(&mut doc, page_id, &catalog, &lay_missing, &geom, &vp);
+            embed_shaped_paragraph(&mut doc, page_id, &empty_catalog, &lay_missing, &geom, &vp);
         assert!(
-            embed_res.is_err(),
-            "R2-M1 failure: missing glyph \\u{{F8FE}} was silently substituted instead of rejected!"
+            matches!(embed_res, Err(PdfCoreError::FontUnavailable(_))),
+            "R2-M1/R3-N1 failure: missing glyph in controlled catalog did not fail with FontUnavailable!"
         );
 
         // 2. R2-M2: Decomposed accents & ligatures ("Cafe\u{0301} office e\u{0301}") extract exact Unicode!

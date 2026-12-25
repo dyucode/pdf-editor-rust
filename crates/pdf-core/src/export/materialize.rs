@@ -137,6 +137,38 @@ pub fn materialize_revision(
 
         // 2. Materialize ScannedImage / ManualRegionOnly edits from clean raster
         if !scan_blocks.is_empty() {
+            // R3-B2: Validate every scan replacement layout BEFORE rasterizing or modifying the page!
+            let mut shaped_layouts: Vec<Option<ParagraphLayout>> =
+                Vec::with_capacity(scan_blocks.len());
+            for blk in &scan_blocks {
+                let lay = match &blk.current {
+                    BlockContent::Deleted => None,
+                    BlockContent::Text {
+                        spans,
+                        line_height_factor,
+                        alignment,
+                        auto_shrink,
+                    } => {
+                        let resolved = resolve_paragraph_layout(
+                            catalog,
+                            spans,
+                            blk.geometry.local_bounds,
+                            *line_height_factor,
+                            *alignment,
+                            *auto_shrink,
+                        );
+                        if !resolved.missing_characters.is_empty() {
+                            return Err(PdfCoreError::FontUnavailable(format!(
+                                "扫描替换文本包含当前可用字体缺失的字符：{:?}，已阻止缺字保存",
+                                resolved.missing_characters
+                            )));
+                        }
+                        Some(resolved)
+                    }
+                };
+                shaped_layouts.push(lay);
+            }
+
             let interp = crate::content::interpret_page(&doc, page_idx)?;
             let target_dpi = if let Some(biggest_img) = interp
                 .images
@@ -155,9 +187,6 @@ pub fn materialize_revision(
                 216.0
             };
 
-            // If vector edits happened on the same hybrid page, rasterize after vector surgery so
-            // overlapping scan repair borders reflect updated vector graphics rather than stale text;
-            // otherwise rasterize directly from immutable `session.source_bytes`!
             let source_for_scan = if vector_blocks.is_empty() {
                 session.source_bytes.to_vec()
             } else {
@@ -171,28 +200,6 @@ pub fn materialize_revision(
             let base_rgba =
                 PageRenderer::render_full_page_pdf_bytes(&source_for_scan, page_idx, target_dpi)?;
             let base_rgb = base_rgba.to_rgb_image();
-
-            let mut shaped_layouts: Vec<Option<ParagraphLayout>> =
-                Vec::with_capacity(scan_blocks.len());
-            for blk in &scan_blocks {
-                let lay = match &blk.current {
-                    BlockContent::Deleted => None,
-                    BlockContent::Text {
-                        spans,
-                        line_height_factor,
-                        alignment,
-                        auto_shrink,
-                    } => Some(resolve_paragraph_layout(
-                        catalog,
-                        spans,
-                        blk.geometry.local_bounds,
-                        *line_height_factor,
-                        *alignment,
-                        *auto_shrink,
-                    )),
-                };
-                shaped_layouts.push(lay);
-            }
 
             let pairs: Vec<(&EditableBlock, Option<&ParagraphLayout>)> = scan_blocks
                 .iter()

@@ -506,13 +506,15 @@ fn parse_single_font(doc: &Document, f_dict: &Dictionary) -> PdfFontInfo {
     let (is_two_byte_cid, mut encoding_verified) = if is_type0 {
         match f_dict.get(b"Encoding").ok().map(|o| resolve_obj(doc, o)) {
             Some(Object::Name(enc)) => {
-                let verified_2b = enc == b"Identity-H"
+                let two_byte = enc == b"Identity-H"
                     || enc == b"Identity-V"
                     || enc.ends_with(b"-UCS2-H")
                     || enc.ends_with(b"-UCS2-V")
                     || enc.ends_with(b"-UTF16-H")
                     || enc.ends_with(b"-UTF16-V");
-                (verified_2b, verified_2b)
+                // R3-M1: Only horizontal `Identity-H` guarantees character code == CID in `/W`!
+                let verified_horizontal_identity = enc == b"Identity-H";
+                (two_byte, verified_horizontal_identity)
             }
             _ => (true, false),
         }

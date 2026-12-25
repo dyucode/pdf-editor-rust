@@ -108,6 +108,40 @@ pub fn shape_paragraph(
         plain_text.push_str(&sp.text);
     }
 
+    if catalog.ordered_keys.is_empty() {
+        let mut missing_characters = Vec::new();
+        for ch in plain_text.chars() {
+            if !ch.is_control() && !ch.is_whitespace() && !missing_characters.contains(&ch) {
+                missing_characters.push(ch);
+            }
+        }
+        return ParagraphLayout {
+            mode: ParagraphLayoutMode::EditedReflow,
+            plain_text,
+            bounds_local: local_bounds,
+            lines: vec![LineLayout {
+                line_index: 0,
+                byte_range: 0..0,
+                baseline_y_pt: dominant_size,
+                top_y_pt: 0.0,
+                bottom_y_pt: base_line_h,
+                width_pt: 0.0,
+                ended_with_hard_break: false,
+            }],
+            glyphs: Vec::new(),
+            clusters: Vec::new(),
+            carets: vec![CaretStop {
+                byte_index: 0,
+                line_index: 0,
+                x_pt: 0.0,
+                top_y_pt: 0.0,
+                bottom_y_pt: base_line_h,
+            }],
+            overflow: None,
+            missing_characters,
+        };
+    }
+
     let mut buffer = Buffer::new(
         &mut catalog.font_system,
         Metrics::new(dominant_size as f32, base_line_h as f32),
@@ -162,6 +196,7 @@ pub fn shape_paragraph(
 
     let mut missing_characters: Vec<char> = Vec::new();
     let mut clusters_by_line: Vec<Vec<ShapedCluster>> = vec![Vec::new(); line_byte_starts.len()];
+    let mut saw_any_shaped_glyph = false;
 
     for run in buffer.layout_runs() {
         let li = run.line_i;
@@ -172,6 +207,7 @@ pub fn shape_paragraph(
         let line_clusters = &mut clusters_by_line[li];
 
         for g in run.glyphs.iter() {
+            saw_any_shaped_glyph = true;
             let g_start = (line_global_start + g.start).min(line_global_end);
             let g_end = (line_global_start + g.end).min(line_global_end).max(g_start);
             let raw_cluster_str = &plain_text[g_start..g_end];
@@ -236,6 +272,14 @@ pub fn shape_paragraph(
                 text: raw_cluster_str.to_string(),
                 pieces: resolved_pieces,
             });
+        }
+    }
+
+    if !saw_any_shaped_glyph {
+        for ch in plain_text.chars() {
+            if !ch.is_control() && !ch.is_whitespace() && !missing_characters.contains(&ch) {
+                missing_characters.push(ch);
+            }
         }
     }
 

@@ -575,34 +575,37 @@ pub fn render_document_canvas(
         for ev in &raw_events {
             match ev {
                 egui::Event::Ime(ime_ev) => {
+                    let is_commit_event = matches!(ime_ev, egui::ImeEvent::Commit(_));
                     c.editor.handle_ime_event(ime_ev, c.catalog);
-                    // R2-M5: Execute any deferred transition once OS IME finishes committing!
-                    if let Some(cont) = c.editor.take_ready_ime_transition() {
-                        match cont {
-                            PendingImeTransition::CommitDraft => {
-                                if c.editor.commit_to_document(c.session).is_some() {
-                                    events.push(CanvasEvent::RevisionChanged);
+                    // R2-M5 & R3-B1: Execute deferred transition ONLY after `ImeEvent::Commit` resolves composition!
+                    if is_commit_event {
+                        if let Some(cont) = c.editor.take_ready_ime_transition() {
+                            match cont {
+                                PendingImeTransition::CommitDraft => {
+                                    if c.editor.commit_to_document(c.session).is_some() {
+                                        events.push(CanvasEvent::RevisionChanged);
+                                    }
+                                    c.state.toolbar_anchor = None;
                                 }
-                                c.state.toolbar_anchor = None;
-                            }
-                            PendingImeTransition::SwitchToBlock { block_id, caret_pt } => {
-                                if c.editor.commit_to_document(c.session).is_some() {
-                                    events.push(CanvasEvent::RevisionChanged);
+                                PendingImeTransition::SwitchToBlock { block_id, caret_pt } => {
+                                    if c.editor.commit_to_document(c.session).is_some() {
+                                        events.push(CanvasEvent::RevisionChanged);
+                                    }
+                                    c.editor.begin_editing(c.session, block_id, c.catalog);
+                                    events.push(CanvasEvent::RequestCleanSurface {
+                                        block_id,
+                                        is_hover_prewarm: false,
+                                    });
+                                    c.editor.place_caret_from_page_point(caret_pt, false);
+                                    c.state.toolbar_anchor = None;
                                 }
-                                c.editor.begin_editing(c.session, block_id, c.catalog);
-                                events.push(CanvasEvent::RequestCleanSurface {
-                                    block_id,
-                                    is_hover_prewarm: false,
-                                });
-                                c.editor.place_caret_from_page_point(caret_pt, false);
-                                c.state.toolbar_anchor = None;
-                            }
-                            PendingImeTransition::ProvisionalInsert { page_index, rect } => {
-                                if c.editor.commit_to_document(c.session).is_some() {
-                                    events.push(CanvasEvent::RevisionChanged);
+                                PendingImeTransition::ProvisionalInsert { page_index, rect } => {
+                                    if c.editor.commit_to_document(c.session).is_some() {
+                                        events.push(CanvasEvent::RevisionChanged);
+                                    }
+                                    c.editor.begin_provisional_insert(page_index, rect, c.catalog);
+                                    c.state.toolbar_anchor = None;
                                 }
-                                c.editor.begin_provisional_insert(page_index, rect, c.catalog);
-                                c.state.toolbar_anchor = None;
                             }
                         }
                     }

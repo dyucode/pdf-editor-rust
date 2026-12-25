@@ -330,6 +330,59 @@ fn build_compensated_tj_array(
     out
 }
 
+fn is_actual_text_bdc(op: &Operation) -> bool {
+    op.operator == "BDC"
+        && op.operands.get(1).is_some_and(|o| {
+            o.as_dict()
+                .ok()
+                .is_some_and(|d| d.get(b"ActualText").is_ok())
+        })
+}
+
+fn strip_empty_actual_text_spans(ops: Vec<Operation>) -> Vec<Operation> {
+    let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        if is_actual_text_bdc(&ops[i]) {
+            let mut depth = 1i32;
+            let mut j = i + 1;
+            let mut has_showing_glyphs = false;
+            while j < ops.len() && depth > 0 {
+                let op_name = ops[j].operator.as_str();
+                if op_name == "BDC" || op_name == "BMC" {
+                    depth += 1;
+                } else if op_name == "EMC" {
+                    depth -= 1;
+                } else if matches!(op_name, "Tj" | "'" | "\"") {
+                    has_showing_glyphs = true;
+                } else if op_name == "TJ" {
+                    if let Some(Object::Array(arr)) = ops[j].operands.first() {
+                        if arr.iter().any(|it| it.as_str().is_ok_and(|s| !s.is_empty())) {
+                            has_showing_glyphs = true;
+                        }
+                    }
+                }
+                if depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if depth == 0 && !has_showing_glyphs {
+                // Keep any non-text positioning adjustments (such as compensated numeric `TJ` shifts!)
+                // while removing the obsolete `/ActualText` `BDC .. EMC` wrapper (fixes R3-B3)!
+                for inner in &ops[i + 1..j] {
+                    out.push(inner.clone());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(ops[i].clone());
+        i += 1;
+    }
+    out
+}
+
 pub fn rewrite_page_streams(
     doc: &mut Document,
     page_index: u32,
@@ -600,8 +653,9 @@ pub fn rewrite_page_streams(
             }
         }
 
+        let cleaned_ops = strip_empty_actual_text_spans(new_ops);
         let encoded = Content {
-            operations: new_ops,
+            operations: cleaned_ops,
         }
         .encode()
         .map_err(|e| PdfCoreError::Parse(format!("Encode modified stream failed: {e}")))?;

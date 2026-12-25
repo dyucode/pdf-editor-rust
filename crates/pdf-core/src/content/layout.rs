@@ -65,13 +65,17 @@ fn assemble_lines(glyphs: &[SourceGlyph]) -> Vec<AssembledLine> {
     }
     // Step 1: Assemble monotonic horizontal runs in draw_sequence order so overlapping foreground
     // stamps/watermarks drawn later at the same Y never interleave letters into underlying body text.
+    // R3-B3: Retain ALL physical glyphs (including `g.unicode.is_empty()` continuation glyphs inside
+    // `/ActualText` `BDC..EMC` spans) so every physical glyph ID is captured for clean suppression!
     let mut runs: Vec<Vec<SourceGlyph>> = Vec::new();
-    for g in glyphs.iter().filter(|g| !g.unicode.is_empty()).cloned() {
+    for g in glyphs.iter().cloned() {
         let g_non_horiz = is_non_horizontal_or_unverified(&g);
         let placed = if let Some(last_run) = runs.last_mut() {
             let prev = last_run.last().unwrap();
             let prev_non_horiz = is_non_horizontal_or_unverified(prev);
-            if g_non_horiz && prev_non_horiz {
+            if g.unicode.is_empty() {
+                g.render_mode == prev.render_mode && g.invocation_path == prev.invocation_path
+            } else if g_non_horiz && prev_non_horiz {
                 // Group contiguous rotated run glyphs emitted sequentially
                 let dist = (g.page_quad.points[0].x - prev.page_quad.points[0].x)
                     .hypot(g.page_quad.points[0].y - prev.page_quad.points[0].y);
@@ -339,19 +343,28 @@ fn build_rich_spans_and_quads(
     };
 
     for (line_idx, ln) in lines.iter().enumerate() {
-        for (g_idx, g) in ln.glyphs.iter().enumerate() {
+        let mut prev_physical_rect: Option<RectPt> = None;
+        let mut prev_fs = ln.font_size_pt;
+        for g in &ln.glyphs {
             let fam = strip_subset_tag(&g.font_postscript);
             let g_rect = g.page_quad.bounding_rect();
-            if g_idx > 0 {
-                let prev = &ln.glyphs[g_idx - 1];
-                let prev_rect = prev.page_quad.bounding_rect();
+            if g.unicode.is_empty() {
+                // R3-B3: Continuation glyph of an `/ActualText` cluster — extend last char quad without adding text/spaces!
+                if let Some((_, last_q)) = char_quads.last_mut() {
+                    *last_q = last_q.union(&to_local(g_rect));
+                }
+                prev_physical_rect =
+                    Some(prev_physical_rect.map_or(g_rect, |r| r.union(&g_rect)));
+                continue;
+            }
+            if let Some(prev_rect) = prev_physical_rect {
                 let gap = g_rect.x0 - prev_rect.x1;
                 let last_cjk = spans
                     .last()
                     .and_then(|s| s.text.chars().last())
                     .is_some_and(is_cjk_char);
                 let curr_cjk = g.unicode.chars().next().is_some_and(is_cjk_char);
-                if gap > prev.font_size_pt * 0.25
+                if gap > prev_fs * 0.25
                     && !spans.last().is_some_and(|s| s.text.ends_with(' '))
                     && !g.unicode.starts_with(' ')
                     && !last_cjk
@@ -364,10 +377,10 @@ fn build_rich_spans_and_quads(
                     ));
                 }
             }
-            if !g.unicode.is_empty() {
-                push_piece(&mut spans, &g.unicode, &fam, g.font_size_pt, g.color, g.bold, g.italic);
-                char_quads.push((g.unicode.clone(), to_local(g_rect)));
-            }
+            push_piece(&mut spans, &g.unicode, &fam, g.font_size_pt, g.color, g.bold, g.italic);
+            char_quads.push((g.unicode.clone(), to_local(g_rect)));
+            prev_physical_rect = Some(g_rect);
+            prev_fs = g.font_size_pt;
         }
 
         if line_idx + 1 < lines.len() {

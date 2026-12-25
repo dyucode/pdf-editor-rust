@@ -70,6 +70,7 @@ struct SlotState {
     last_written_doc_id: Option<DocumentId>,
     last_consumed_baseline: Option<FileFingerprint>,
     last_written_fingerprint: Option<FileFingerprint>,
+    latest_durable_outcome: Option<SaveOutcome>,
     latest_outcome: Option<std::result::Result<SaveOutcome, StoredSaveError>>,
     pending: Option<PendingSave>,
 }
@@ -201,6 +202,16 @@ impl SaveCoordinator {
         self.inflight_count.load(Ordering::SeqCst) > 0
     }
 
+    pub fn latest_durable_outcome(&self, target_path: &Path) -> Option<SaveOutcome> {
+        let key = normalize_dest_key(target_path);
+        let slot = {
+            let map = self.slots.lock().unwrap();
+            map.get(&key).cloned()
+        }?;
+        let guard = slot.state.lock().unwrap();
+        guard.latest_durable_outcome.clone()
+    }
+
     pub fn save_session_to_path(
         &self,
         session_snapshot: DocumentSession,
@@ -326,6 +337,7 @@ impl SaveCoordinator {
                     guard.last_written_doc_id = Some(outcome.doc_id);
                     guard.last_consumed_baseline = consumed_base;
                     guard.last_written_fingerprint = Some(outcome.new_fingerprint);
+                    guard.latest_durable_outcome = Some(outcome.clone());
                     guard.latest_outcome = Some(Ok(outcome.clone()));
                 }
                 Err(PdfCoreError::ExternalModification) => {
@@ -937,5 +949,305 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_r3_actual_text_reedit_scan_missing_glyph_durable_coalesce_and_giant_budget() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+
+        // 1. R3-B3: Build a genuine multi-glyph `/Span << /ActualText <FEFF00430061006600E9> >> BDC (Caf) Tj (e') Tj EMC`
+        // stream (2 separate painted Tj operators covering 5 physical glyphs inside one /ActualText cluster!),
+        // open as a DocumentSession, re-edit to "PlainReplacement", materialize & reopen -> ZERO leftover continuation glyphs!
+        let mut base_doc = Document::with_version("1.7");
+        let pages_id = base_doc.new_object_id();
+        let f_helv = base_doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let res_act = base_doc.add_object(dictionary! { "Font" => dictionary! { "F1" => f_helv } });
+        let page_id = base_doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_act,
+        });
+        base_doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 },
+            ),
+        );
+        let cat_id = base_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        base_doc.trailer.set("Root", cat_id);
+
+        let geom0 = ParagraphGeometry::from_page_rect(RectPt::new(60.0, 100.0, 320.0, 140.0));
+        let bdc_props = dictionary! {
+            "ActualText" => Object::String(
+                vec![0xFE, 0xFF, 0x00, 0x43, 0x00, 0x61, 0x00, 0x66, 0x00, 0xE9],
+                lopdf::StringFormat::Hexadecimal,
+            ),
+        };
+        let cid0 = base_doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                    Operation::new("Td", vec![60.into(), 720.into()]),
+                    Operation::new("BDC", vec![Object::Name(b"Span".to_vec()), Object::Dictionary(bdc_props)]),
+                    Operation::new("Tj", vec![Object::string_literal("Caf")]),
+                    Operation::new("Tj", vec![Object::string_literal("e'")]),
+                    Operation::new("EMC", vec![]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        base_doc
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", cid0);
+        let mut step1_bytes = Vec::new();
+        base_doc.save_to(&mut step1_bytes).unwrap();
+
+        // Reopen as an editable session and replace the entire `/ActualText` paragraph!
+        let (mut sess_act, _, _) =
+            open_pdf_session(DocumentId(301), step1_bytes, None, LayoutGranularity::Paragraph)
+                .unwrap();
+        let act_bid = sess_act.blocks_on_page(0)[0].id;
+        let act_geom = sess_act.block(act_bid).unwrap().geometry;
+        sess_act.commit_block_edit(
+            act_bid,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "PlainReplacement".to_string(),
+                    font_family: "Arial".to_string(),
+                    font_size_pt: 14.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.35,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            act_geom,
+            None,
+        );
+        let step2_bytes =
+            materialize_revision(&sess_act, sess_act.current_revision(), &mut catalog, None)
+                .unwrap();
+        let reopened2 = Document::load_mem(&step2_bytes).unwrap();
+        let ip2 = interpret_page(&reopened2, 0).unwrap();
+        let txt2: String = ip2.glyphs.iter().map(|g| g.unicode.as_str()).collect();
+        assert_eq!(
+            txt2, "PlainReplacement",
+            "R3-B3 failure: re-editing /ActualText paragraph left ghost glyphs or stale /ActualText! Got `{txt2}` (glyph count = {})",
+            ip2.glyphs.len()
+        );
+        assert_eq!(
+            ip2.glyphs.len(),
+            "PlainReplacement".len(),
+            "R3-B3 failure: physical continuation glyphs from replaced /ActualText cluster survived in stream!"
+        );
+
+        // 2. R3-B2 & R3-N1: Controlled empty FontCatalog MUST reject SCAN text replacement with FontUnavailable!
+        let mut empty_catalog = FontCatalog::empty();
+        let mut sess_scan = DocumentSession::new(
+            DocumentId(302),
+            build_colored_card_pdf(),
+            vec![crate::document::EditableBlock {
+                id: crate::document::BlockId(1),
+                engine: crate::document::BlockEngineKind::ScannedImage,
+                capability: crate::document::EditCapability::ScanEditable,
+                source: crate::document::SourceAnchor::ScanRegion {
+                    page_index: 0,
+                    original_bounds: RectPt::new(60.0, 100.0, 220.0, 140.0),
+                    hidden_ocr_glyph_ids: Vec::new(),
+                    ocr_confidence: 0.99,
+                },
+                original_content: BlockContent::Deleted,
+                original_geometry: geom0,
+                current: BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: "扫描生僻字保护".to_string(),
+                        font_family: "SimSun".to_string(),
+                        font_size_pt: 14.0,
+                        color: ColorRgba::BLACK,
+                        bold: false,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.3,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                },
+                geometry: geom0,
+                scan_params: crate::document::ScanRepairParams::default(),
+                z_order: 1,
+                dirty: true,
+                version: 1,
+            }],
+        );
+        let scan_rev = sess_scan.commit_block_edit(
+            crate::document::BlockId(1),
+            sess_scan.block(crate::document::BlockId(1)).unwrap().current.clone(),
+            geom0,
+            None,
+        );
+        // Force a new dirty revision
+        let _ = scan_rev;
+        let scan_missing_res = materialize_revision(
+            &sess_scan,
+            sess_scan.current_revision(),
+            &mut empty_catalog,
+            None,
+        );
+        assert!(
+            matches!(scan_missing_res, Err(PdfCoreError::FontUnavailable(_))),
+            "R3-B2/N1 failure: scan replacement with missing glyphs in controlled catalog did not fail with FontUnavailable! Got: {:?}",
+            scan_missing_res.err()
+        );
+
+        // 3. R3-M1: Non-identity Type0 `UniGB-UCS2-H` MUST NOT be treated as verified direct-edit width authority!
+        let mut doc_unigb = Document::with_version("1.7");
+        let pages_u = doc_unigb.new_object_id();
+        let cid_desc = doc_unigb.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2",
+            "BaseFont" => "STSong-Light", "DW" => 1000,
+        });
+        let f_unigb = doc_unigb.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0",
+            "BaseFont" => "STSong-Light", "Encoding" => "UniGB-UCS2-H",
+            "DescendantFonts" => vec![cid_desc.into()],
+        });
+        let res_u = doc_unigb.add_object(dictionary! { "Font" => dictionary! { "F1" => f_unigb } });
+        let s_u = doc_unigb.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![60.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::String(vec![0x4E, 0x2D, 0x56, 0xFD], lopdf::StringFormat::Hexadecimal)]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let p_u = doc_unigb.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_u,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_u, "Contents" => s_u,
+        });
+        doc_unigb.objects.insert(
+            pages_u,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p_u.into()], "Count" => 1 }),
+        );
+        let cat_u = doc_unigb.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_u });
+        doc_unigb.trailer.set("Root", cat_u);
+        let ip_u = interpret_page(&doc_unigb, 0).unwrap();
+        let blks_u = crate::content::reconstruct_paragraphs(&ip_u, LayoutGranularity::Paragraph, 1);
+        assert_eq!(
+            blks_u[0].capability,
+            crate::document::EditCapability::ManualRegionOnly,
+            "R3-M1 failure: UniGB-UCS2-H non-identity CMap was falsely treated as verified direct-edit authority!"
+        );
+
+        // 4. R3-M2: Durable Revision 1 outcome survives subsequent failed Revision 2 save!
+        let tmp_dir = std::env::temp_dir().join(format!("pdf_rust_r3m2_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let dest = tmp_dir.join("durable_track.pdf");
+        let (mut sess_d, _, _) = open_pdf_session(
+            DocumentId(303),
+            build_colored_card_pdf(),
+            None,
+            LayoutGranularity::Paragraph,
+        )
+        .unwrap();
+        let bid_d = sess_d.blocks_on_page(0)[0].id;
+        let geom_d = sess_d.block(bid_d).unwrap().geometry;
+        sess_d.commit_block_edit(
+            bid_d,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "第一版成功落盘".to_string(),
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom_d,
+            None,
+        );
+        let coord = SaveCoordinator::new();
+        let out1 = coord.save_session_to_path(sess_d.clone(), &dest, None).unwrap();
+        assert_eq!(out1.saved_revision, RevisionId(1));
+
+        // Revision 2 contains unassigned Supplementary PUA-B `\u{10FFFD}` -> save fails, disk still has Revision 1!
+        sess_d.commit_block_edit(
+            bid_d,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "第二版失败\u{10FFFD}".to_string(),
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom_d,
+            None,
+        );
+        let res2 = coord.save_session_to_path(sess_d, &dest, Some(out1.new_fingerprint));
+        assert!(res2.is_err());
+        let durable = coord.latest_durable_outcome(&dest);
+        assert_eq!(
+            durable.map(|d| d.saved_revision),
+            Some(RevisionId(1)),
+            "R3-M2 failure: SaveCoordinator failed to preserve latest_durable_outcome(RevisionId(1)) after Revision 2 failure!"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 5. R3-M3: Giant 14400x14400 pt page respects <= 2 MiB thumbnail cap AND <= 48 MiB OCR/scan cap in PageRenderer!
+        let mut giant_doc = Document::with_version("1.7");
+        let g_pages = giant_doc.new_object_id();
+        let g_stream = giant_doc.add_object(Stream::new(lopdf::Dictionary::new(), Vec::new()));
+        let g_page = giant_doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => g_pages,
+            "MediaBox" => vec![0.into(), 0.into(), 14_400.into(), 14_400.into()],
+            "Resources" => lopdf::Dictionary::new(),
+            "Contents" => g_stream,
+        });
+        giant_doc.objects.insert(
+            g_pages,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![g_page.into()], "Count" => 1 }),
+        );
+        let g_cat = giant_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => g_pages });
+        giant_doc.trailer.set("Root", g_cat);
+        let mut giant_bytes = Vec::new();
+        giant_doc.save_to(&mut giant_bytes).unwrap();
+
+        let thumb_bmp = PageRenderer::render_full_page_pdf_bytes(&giant_bytes, 0, 3.6).unwrap();
+        assert!(
+            thumb_bmp.byte_len() <= 2 * 1024 * 1024,
+            "R3-M3 failure: giant thumbnail RGBA allocated {} bytes (> 2 MiB cap due to 0.15 scale floor)!",
+            thumb_bmp.byte_len()
+        );
+        let ocr_bmp = PageRenderer::render_full_page_pdf_bytes(&giant_bytes, 0, 200.0).unwrap();
+        assert!(
+            ocr_bmp.byte_len() <= 48 * 1024 * 1024,
+            "R3-M3 failure: giant 200-DPI OCR render allocated {} bytes (> 48 MiB safety cap)!",
+            ocr_bmp.byte_len()
+        );
     }
 }

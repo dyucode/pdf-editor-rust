@@ -83,11 +83,23 @@ pub fn get_page_content_stream_ids(doc: &Document, page_id: ObjectId) -> Vec<Obj
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimpleFontEncoding {
+    Standard,
+    WinAnsi,
+    MacRoman,
+    Custom,
+}
+
 #[derive(Debug, Clone)]
 pub struct PdfFontInfo {
     pub postscript_name: String,
+    pub is_type0: bool,
     pub is_two_byte_cid: bool,
-    pub has_authoritative_widths: bool,
+    pub encoding_verified: bool,
+    pub simple_encoding: SimpleFontEncoding,
+    pub has_explicit_dw_or_w: bool,
+    pub has_custom_differences: bool,
     pub to_unicode: HashMap<u32, String>,
     pub widths: HashMap<u32, f64>,
     pub default_width: f64,
@@ -99,8 +111,12 @@ impl Default for PdfFontInfo {
     fn default() -> Self {
         Self {
             postscript_name: "Helvetica".to_string(),
+            is_type0: false,
             is_two_byte_cid: false,
-            has_authoritative_widths: true,
+            encoding_verified: true,
+            simple_encoding: SimpleFontEncoding::WinAnsi,
+            has_explicit_dw_or_w: false,
+            has_custom_differences: false,
             to_unicode: HashMap::new(),
             widths: HashMap::new(),
             default_width: 556.0,
@@ -152,22 +168,59 @@ impl PdfFontInfo {
         out
     }
 
-    pub fn glyph_width_thousandths(&self, code: u32, unicode: &str) -> f64 {
+    /// Returns `(width_thousandths, is_exact_for_this_glyph)` resolved strictly from the font's
+    /// character encoding and verified metrics — never from `/ToUnicode` guesses (fixes R2-M3).
+    pub fn glyph_width_thousandths(&self, code: u32, _unicode: &str) -> (f64, bool) {
+        if self.is_type0 {
+            if !self.encoding_verified {
+                return (self.default_width, false);
+            }
+            if let Some(&w) = self.widths.get(&code) {
+                return (w, true);
+            }
+            return (self.default_width, self.has_explicit_dw_or_w);
+        }
         if let Some(&w) = self.widths.get(&code) {
-            return w;
+            return (w, true);
         }
-        if self.is_two_byte_cid {
-            return self.default_width;
-        }
-        if let Some(ch) = unicode.chars().next() {
-            if let Some(afm_w) = standard14_afm_width(&self.postscript_name, self.bold, ch) {
-                return afm_w;
-            }
-            if ch > '\u{2E80}' {
-                return 1000.0;
+        if !self.has_custom_differences && self.encoding_verified && code <= 0xFF {
+            if let Some(enc_ch) = decode_standard14_encoded_byte(code as u8, self.simple_encoding) {
+                if let Some(afm_w) =
+                    standard14_afm_width(&self.postscript_name, self.bold, self.italic, enc_ch)
+                {
+                    return (afm_w, true);
+                }
             }
         }
-        self.default_width
+        (self.default_width, false)
+    }
+}
+
+fn decode_standard14_encoded_byte(b: u8, enc: SimpleFontEncoding) -> Option<char> {
+    match enc {
+        SimpleFontEncoding::Custom => None,
+        SimpleFontEncoding::WinAnsi => {
+            if (0x20..=0x7E).contains(&b) {
+                Some(b as char)
+            } else {
+                None
+            }
+        }
+        SimpleFontEncoding::MacRoman => {
+            if (0x20..=0x7E).contains(&b) {
+                Some(b as char)
+            } else {
+                None
+            }
+        }
+        SimpleFontEncoding::Standard => {
+            // In Adobe StandardEncoding, 0x20..=0x7E match ASCII except 0x27 (quoteright) & 0x60 (quoteleft)
+            if (0x20..=0x7E).contains(&b) && b != 0x27 && b != 0x60 {
+                Some(b as char)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -203,16 +256,75 @@ fn is_standard14_font_name(ps_name: &str) -> bool {
     )
 }
 
-fn standard14_afm_width(ps_name: &str, is_bold: bool, ch: char) -> Option<f64> {
+fn standard14_afm_width(ps_name: &str, is_bold: bool, is_italic: bool, ch: char) -> Option<f64> {
+    if !is_standard14_font_name(ps_name) {
+        return None;
+    }
     let clean = ps_name
         .to_ascii_lowercase()
         .replace(['-', '_', ' ', ','], "");
     if clean.starts_with("courier") {
-        return Some(600.0);
+        return if ch.is_ascii() { Some(600.0) } else { None };
     }
     if clean.starts_with("times") {
-        let w = if is_bold {
-            match ch {
+        let w = match (is_bold, is_italic) {
+            (true, true) => match ch {
+                ' ' | ',' | '.' => 250,
+                '!' | ':' | ';' | 'I' => 389,
+                '"' => 555,
+                '#' | '$' | '0'..='9' | '+' | '<' | '=' | '>' | '?' | '_' | 'a' | 'b' | 'd'
+                | 'g' | 'h' | 'k' | 'n' | 'o' | 'p' | 'q' | 'u' | 'v' | 'x' | 'y' => 500,
+                '%' => 833,
+                '&' | 'G' | 'M' | 'O' | 'Q' => 778,
+                '\'' | 'i' | 'j' | 'l' | 't' => 278,
+                '(' | ')' | '-' | '[' | ']' | 'f' => 333,
+                '*' => 500,
+                '/' | '\\' => 278,
+                '@' => 832,
+                'A' | 'B' | 'C' | 'E' | 'K' | 'R' | 'V' | 'X' | 'w' => 667,
+                'D' | 'H' | 'N' | 'U' => 722,
+                'F' | 'L' | 'P' | 'T' | 'Y' | 'Z' => 611,
+                'J' => 444,
+                'S' => 556,
+                'W' => 889,
+                '^' => 570,
+                '`' => 333,
+                'c' | 'e' | 'z' => 444,
+                'm' => 778,
+                'r' | 's' => 389,
+                '{' | '}' => 348,
+                '|' => 220,
+                '~' => 570,
+                _ => return None,
+            },
+            (false, true) => match ch {
+                ' ' | ',' | '.' => 250,
+                '!' | '(' | ')' | '-' | ':' | ';' | 'I' | '[' | ']' => 333,
+                '"' => 420,
+                '#' | '$' | '0'..='9' | '?' | '_' | 'a' | 'b' | 'd' | 'g' | 'h' | 'n' | 'o'
+                | 'p' | 'q' | 'u' => 500,
+                '%' => 833,
+                '&' | 'G' | 'O' | 'Q' | 'm' => 778,
+                '\'' => 214,
+                '*' => 500,
+                '+' | '<' | '=' | '>' | '^' | '~' => 675,
+                '/' | '\\' | 'f' | 'i' | 'j' | 'l' | 't' => 278,
+                '@' => 920,
+                'A' | 'B' | 'E' | 'F' | 'P' | 'R' | 'T' | 'V' | 'X' | 'Y' => 611,
+                'C' | 'K' | 'w' => 667,
+                'D' | 'H' | 'N' | 'U' => 722,
+                'J' | 'c' | 'e' | 'k' | 'v' | 'x' | 'y' => 444,
+                'L' | 'Z' => 556,
+                'M' => 833,
+                'S' => 500,
+                'W' => 889,
+                '`' => 333,
+                'r' | 's' | 'z' => 389,
+                '{' | '}' => 400,
+                '|' => 275,
+                _ => return None,
+            },
+            (true, false) => match ch {
                 ' ' | ',' | '.' | ':' | ';' => 250,
                 '!' | '\'' | '|' | 'I' => 333,
                 '"' => 555,
@@ -246,9 +358,8 @@ fn standard14_afm_width(ps_name: &str, is_bold: bool, ch: char) -> Option<f64> {
                 'w' => 722,
                 '{' | '}' => 394,
                 _ => return None,
-            }
-        } else {
-            match ch {
+            },
+            (false, false) => match ch {
                 ' ' | ',' | '.' => 250,
                 '!' | '(' | ')' | '-' | 'I' | '[' | ']' | 'f' | 'r' => 333,
                 '"' => 408,
@@ -278,7 +389,7 @@ fn standard14_afm_width(ps_name: &str, is_bold: bool, ch: char) -> Option<f64> {
                 '|' => 200,
                 '~' => 541,
                 _ => return None,
-            }
+            },
         };
         return Some(w as f64);
     }
@@ -392,8 +503,63 @@ fn parse_single_font(doc: &Document, f_dict: &Dictionary) -> PdfFontInfo {
     let mut italic = lower.contains("italic") || lower.contains("oblique");
 
     let is_type0 = subtype == b"Type0";
+    let (is_two_byte_cid, mut encoding_verified) = if is_type0 {
+        match f_dict.get(b"Encoding").ok().map(|o| resolve_obj(doc, o)) {
+            Some(Object::Name(enc)) => {
+                let verified_2b = enc == b"Identity-H"
+                    || enc == b"Identity-V"
+                    || enc.ends_with(b"-UCS2-H")
+                    || enc.ends_with(b"-UCS2-V")
+                    || enc.ends_with(b"-UTF16-H")
+                    || enc.ends_with(b"-UTF16-V");
+                (verified_2b, verified_2b)
+            }
+            _ => (true, false),
+        }
+    } else {
+        (false, true)
+    };
+    let mut simple_encoding = SimpleFontEncoding::Standard;
     let mut default_width = if is_type0 { 1000.0 } else { 556.0 };
     let mut widths = HashMap::new();
+    let mut has_explicit_dw_or_w = false;
+    let mut has_custom_differences = false;
+
+    if !is_type0 {
+        if let Ok(enc_obj) = f_dict.get(b"Encoding") {
+            match resolve_obj(doc, enc_obj) {
+                Object::Name(enc_name) => {
+                    simple_encoding = match enc_name.as_slice() {
+                        b"WinAnsiEncoding" => SimpleFontEncoding::WinAnsi,
+                        b"MacRomanEncoding" => SimpleFontEncoding::MacRoman,
+                        b"StandardEncoding" => SimpleFontEncoding::Standard,
+                        _ => {
+                            encoding_verified = false;
+                            SimpleFontEncoding::Custom
+                        }
+                    };
+                }
+                Object::Dictionary(enc_dict) => {
+                    if let Ok(base_name) = enc_dict.get(b"BaseEncoding").and_then(|o| o.as_name()) {
+                        simple_encoding = match base_name {
+                            b"WinAnsiEncoding" => SimpleFontEncoding::WinAnsi,
+                            b"MacRomanEncoding" => SimpleFontEncoding::MacRoman,
+                            b"StandardEncoding" => SimpleFontEncoding::Standard,
+                            _ => SimpleFontEncoding::Custom,
+                        };
+                    }
+                    if enc_dict.get(b"Differences").is_ok() {
+                        has_custom_differences = true;
+                        simple_encoding = SimpleFontEncoding::Custom;
+                    }
+                }
+                _ => {
+                    encoding_verified = false;
+                    simple_encoding = SimpleFontEncoding::Custom;
+                }
+            }
+        }
+    }
 
     if is_type0 {
         if let Ok(desc_obj) = f_dict.get(b"DescendantFonts") {
@@ -406,10 +572,14 @@ fn parse_single_font(doc: &Document, f_dict: &Dictionary) -> PdfFontInfo {
                             .and_then(|o| obj_as_f64(resolve_obj(doc, o)))
                         {
                             default_width = dw;
+                            has_explicit_dw_or_w = true;
                         }
                         if let Ok(w_obj) = cid_dict.get(b"W") {
                             if let Object::Array(w_arr) = resolve_obj(doc, w_obj) {
                                 parse_cid_w_array(doc, w_arr, &mut widths);
+                                if !widths.is_empty() {
+                                    has_explicit_dw_or_w = true;
+                                }
                             }
                         }
                         apply_descriptor_flags(doc, cid_dict, &mut bold, &mut italic);
@@ -445,17 +615,14 @@ fn parse_single_font(doc: &Document, f_dict: &Dictionary) -> PdfFontInfo {
         }
     }
 
-    let has_authoritative_widths = !widths.is_empty()
-        || (is_type0
-            && f_dict
-                .get(b"DescendantFonts")
-                .is_ok())
-        || is_standard14_font_name(&base_font);
-
     PdfFontInfo {
         postscript_name: base_font,
-        is_two_byte_cid: is_type0,
-        has_authoritative_widths,
+        is_type0,
+        is_two_byte_cid,
+        encoding_verified,
+        simple_encoding,
+        has_explicit_dw_or_w,
+        has_custom_differences,
         to_unicode,
         widths,
         default_width,

@@ -86,7 +86,7 @@ struct PreparedSubsetFont {
 fn build_and_embed_subset_face(
     doc: &mut Document,
     entry: &FontFaceEntry,
-    used_glyphs: &[(u16, String)],
+    used_glyphs: &[(u16, Option<String>)],
     unique_tag: usize,
 ) -> Result<PreparedSubsetFont> {
     let mut remapper = GlyphRemapper::new();
@@ -95,12 +95,16 @@ fn build_and_embed_subset_face(
     let mut orig_to_subset_gid = HashMap::new();
     let mut primary_unicode_for_sub_gid: BTreeMap<u16, String> = BTreeMap::new();
 
-    for (orig_gid, uni) in used_glyphs {
+    for (orig_gid, single_glyph_uni) in used_glyphs {
         let sub_gid = remapper.remap(*orig_gid);
         orig_to_subset_gid.insert(*orig_gid, sub_gid);
-        primary_unicode_for_sub_gid
-            .entry(sub_gid)
-            .or_insert_with(|| uni.clone());
+        if let Some(uni) = single_glyph_uni {
+            if !uni.is_empty() {
+                primary_unicode_for_sub_gid
+                    .entry(sub_gid)
+                    .or_insert_with(|| uni.clone());
+            }
+        }
     }
 
     let subset_bytes = subsetter::subset(&entry.raw_bytes, entry.face_index, &remapper)
@@ -256,6 +260,14 @@ pub fn embed_shaped_paragraph(
     geometry: &ParagraphGeometry,
     viewport: &PageViewportTransform,
 ) -> Result<EmbeddedParagraphOps> {
+    // R2-M1: Refuse to silently export tofu/spaces when any non-control character lacked font coverage!
+    if !layout.missing_characters.is_empty() {
+        return Err(PdfCoreError::Typography(format!(
+            "当前可用字体缺少以下字符的字形轮廓：{:?}，请安装或切换包含该字符的字体后再保存",
+            layout.missing_characters
+        )));
+    }
+
     if layout.glyphs.is_empty() {
         return Ok(EmbeddedParagraphOps {
             operations_user_space: Vec::new(),
@@ -264,12 +276,17 @@ pub fn embed_shaped_paragraph(
     }
 
     // Group glyphs by FontFaceKey preserving order
-    let mut grouped_by_face: BTreeMap<FontFaceKey, Vec<(u16, String)>> = BTreeMap::new();
+    let mut grouped_by_face: BTreeMap<FontFaceKey, Vec<(u16, Option<String>)>> = BTreeMap::new();
     for g in &layout.glyphs {
+        let single_uni = if g.cluster_glyph_count == 1 {
+            Some(g.unicode_cluster.clone())
+        } else {
+            None
+        };
         grouped_by_face
             .entry(g.face_key)
             .or_default()
-            .push((g.original_gid, g.unicode_cluster.clone()));
+            .push((g.original_gid, single_uni));
     }
 
     let mut prepared_faces: HashMap<FontFaceKey, PreparedSubsetFont> = HashMap::new();
@@ -296,6 +313,7 @@ pub fn embed_shaped_paragraph(
     let mut cur_size_raw: f64 = -1.0;
     let mut cur_color = None;
     let mut cur_syn_bold: Option<bool> = None;
+    let mut open_actual_text_span = false;
 
     for g in &layout.glyphs {
         let prep = &prepared_faces[&g.face_key];
@@ -330,6 +348,26 @@ pub fn embed_shaped_paragraph(
             cur_size_raw = raw_fs;
         }
 
+        if g.is_cluster_start && !g.unicode_cluster.is_empty() {
+            let needs_cluster_actual_text = g.cluster_glyph_count > 1
+                || prep.primary_unicode_for_sub_gid.get(&sub_gid) != Some(&g.unicode_cluster);
+            if needs_cluster_actual_text {
+                let mut props = Dictionary::new();
+                props.set(
+                    "ActualText",
+                    Object::String(
+                        encode_utf16be_bom_bytes(&g.unicode_cluster),
+                        StringFormat::Hexadecimal,
+                    ),
+                );
+                ops.push(Operation::new(
+                    "BDC",
+                    vec![Object::Name(b"Span".to_vec()), Object::Dictionary(props)],
+                ));
+                open_actual_text_span = true;
+            }
+        }
+
         // Compute baseline origin & unit orientation vectors in raw PDF user space (including shaping offsets!)
         let eff_x = g.x_pt + g.x_offset_pt;
         let eff_y = g.baseline_y_pt - g.y_offset_pt;
@@ -361,35 +399,20 @@ pub fn embed_shaped_paragraph(
             ],
         ));
 
-        let needs_actual_text = prep
-            .primary_unicode_for_sub_gid
-            .get(&sub_gid)
-            .is_some_and(|primary| primary != &g.unicode_cluster && !g.unicode_cluster.is_empty());
-
-        if needs_actual_text {
-            let mut props = Dictionary::new();
-            props.set(
-                "ActualText",
-                Object::String(
-                    encode_utf16be_bom_bytes(&g.unicode_cluster),
-                    StringFormat::Hexadecimal,
-                ),
-            );
-            ops.push(Operation::new(
-                "BDC",
-                vec![Object::Name(b"Span".to_vec()), Object::Dictionary(props)],
-            ));
-        }
-
         let cid_bytes = vec![(sub_gid >> 8) as u8, (sub_gid & 0xFF) as u8];
         ops.push(Operation::new(
             "Tj",
             vec![Object::String(cid_bytes, StringFormat::Hexadecimal)],
         ));
 
-        if needs_actual_text {
+        if g.is_cluster_end && open_actual_text_span {
             ops.push(Operation::new("EMC", vec![]));
+            open_actual_text_span = false;
         }
+    }
+
+    if open_actual_text_span {
+        ops.push(Operation::new("EMC", vec![]));
     }
 
     ops.push(Operation::new("ET", vec![]));
@@ -785,6 +808,98 @@ mod tests {
         assert!(
             saw_red_form_glyph,
             "M3 failure: subset font missing from cloned Form XObject local /Resources!"
+        );
+    }
+
+    #[test]
+    fn test_r2_missing_rare_glyph_rejected_and_decomposed_clusters_roundtrip() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+
+        // 1. R2-M1: Unassigned Plane-2 / Private-Use character not present in any font MUST NOT
+        // silently export as space ' ' or arbitrary GID 1!
+        let missing_spans = vec![RichSpan {
+            text: "姓名：\u{F8FE}".to_string(),
+            font_family: "SimSun".to_string(),
+            font_size_pt: 12.0,
+            color: ColorRgba::BLACK,
+            bold: false,
+            italic: false,
+        }];
+        let geom = ParagraphGeometry::from_page_rect(RectPt::new(60.0, 100.0, 300.0, 140.0));
+        let lay_missing = shape_paragraph(
+            &mut catalog,
+            &missing_spans,
+            geom.local_bounds,
+            1.35,
+            TextAlignment::Left,
+        );
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => Dictionary::new(),
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 },
+            ),
+        );
+        let vp = PageViewportTransform {
+            spec: PageBoxSpec {
+                media_box: RectPt::new(0.0, 0.0, 595.0, 842.0),
+                crop_box: None,
+                rotation: PageRotation::Deg0,
+                user_unit: 1.0,
+            },
+            page_origin_screen: ScreenPoint::new(0.0, 0.0),
+            zoom: 1.0,
+            pixels_per_point: 1.0,
+        };
+        let embed_res =
+            embed_shaped_paragraph(&mut doc, page_id, &catalog, &lay_missing, &geom, &vp);
+        assert!(
+            embed_res.is_err(),
+            "R2-M1 failure: missing glyph \\u{{F8FE}} was silently substituted instead of rejected!"
+        );
+
+        // 2. R2-M2: Decomposed accents & ligatures ("Cafe\u{0301} office e\u{0301}") extract exact Unicode!
+        let cluster_text = "Cafe\u{0301} office e\u{0301}";
+        let spans = vec![RichSpan {
+            text: cluster_text.to_string(),
+            font_family: "Arial".to_string(),
+            font_size_pt: 12.0,
+            color: ColorRgba::BLACK,
+            bold: false,
+            italic: false,
+        }];
+        let lay_cl = shape_paragraph(
+            &mut catalog,
+            &spans,
+            geom.local_bounds,
+            1.35,
+            TextAlignment::Left,
+        );
+        let emb_cl =
+            embed_shaped_paragraph(&mut doc, page_id, &catalog, &lay_cl, &geom, &vp).unwrap();
+        let c_bytes = Content {
+            operations: emb_cl.operations_user_space,
+        }
+        .encode()
+        .unwrap();
+        let cid = doc.add_object(Stream::new(Dictionary::new(), c_bytes));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", cid);
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+
+        let ip = interpret_page(&doc, 0).unwrap();
+        let extracted: String = ip.glyphs.iter().map(|g| g.unicode.as_str()).collect();
+        assert_eq!(
+            extracted, cluster_text,
+            "R2-M2 failure: multi-glyph cluster extracted `{extracted}` instead of `{cluster_text}`"
         );
     }
 }

@@ -31,9 +31,13 @@ pub enum JobPriority {
 pub enum JobKind {
     CleanEditingSurface { block_id: BlockId, dpi_milli: u32 },
     FullPageRender { dpi_milli: u32, original: bool },
+    ThumbnailRender { dpi_milli: u32 },
     TileRender { coord: TileCoord },
     PageOcr,
-    RegionOcr { region_hash: u64 },
+    RegionOcr {
+        region_hash: u64,
+        session_token: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +72,7 @@ pub enum WorkerRequest {
         session: DocumentSession,
         region_page_rect: RectPt,
         erase_only: bool,
+        session_token: u64,
     },
 }
 
@@ -81,10 +86,14 @@ pub enum WorkerResultPayload {
     Bitmap(RgbaBitmap),
     OcrBlocks(Vec<EditableBlock>),
     OcrUnavailable(String),
-    RegionBlock {
+    RegionErase {
         block: EditableBlock,
-        erase_only: bool,
     },
+    RegionRecognized {
+        block: EditableBlock,
+        session_token: u64,
+    },
+    RegionOcrFailed(String),
     Error(String),
 }
 
@@ -524,8 +533,27 @@ fn execute_job(
             session,
             region_page_rect,
             erase_only,
+            session_token,
         } => {
+            let (pw_pt, ph_pt) = page_dimensions_from_bytes(&session.source_bytes, key.page_index);
+            let page_domain = RectPt::new(0.0, 0.0, pw_pt.max(1.0), ph_pt.max(1.0));
+            let Some(clipped_rect) = region_page_rect.intersection(&page_domain) else {
+                return WorkerResultPayload::RegionOcrFailed("框选区域超出页面范围，未修改原文档".into());
+            };
+            if clipped_rect.width() < 6.0 || clipped_rect.height() < 5.0 {
+                return WorkerResultPayload::RegionOcrFailed("框选区域过小，请重新框选目标区域".into());
+            }
+
             ensure_ocr_loaded(ocr_engine, ocr_error, ocr_attempted, models_dir);
+            if !*erase_only && ocr_engine.is_none() {
+                let reason = ocr_error
+                    .clone()
+                    .unwrap_or_else(|| "离线 OCR 模型不可用".to_string());
+                return WorkerResultPayload::RegionOcrFailed(format!(
+                    "无法识别选区文字（{reason}），原页面未做任何修改；如需无痕擦除请切换为「直接擦除」模式"
+                ));
+            }
+
             let Ok(bmp) = PageRenderer::render_full_page_pdf_bytes(
                 &session.source_bytes,
                 key.page_index,
@@ -534,11 +562,9 @@ fn execute_job(
                 return WorkerResultPayload::Error("无法渲染当前页面用于区域修复".into());
             };
             let rgb = bmp.to_rgb_image();
-            let (pw_pt, ph_pt) = page_dimensions_from_bytes(&session.source_bytes, key.page_index);
             let sx = rgb.width() as f64 / pw_pt.max(1.0);
             let sy = rgb.height() as f64 / ph_pt.max(1.0);
 
-            // B3: Pair any hidden Tr=3 OCR glyphs intersecting this manual marquee selection!
             let paired_hidden: Vec<u64> = Document::load_mem(&session.source_bytes)
                 .ok()
                 .and_then(|doc| interpret_page(&doc, key.page_index).ok())
@@ -547,62 +573,86 @@ fn execute_job(
                         .into_iter()
                         .filter(|g| {
                             g.is_invisible_ocr()
-                                && g.page_quad.bounding_rect().intersects(region_page_rect)
+                                && g.page_quad.bounding_rect().intersects(&clipped_rect)
                         })
                         .map(|g| g.glyph_uid)
                         .collect()
                 })
                 .unwrap_or_default();
 
-            let ix0 = ((region_page_rect.x0 * sx).floor().max(0.0) as u32).min(rgb.width() - 1);
-            let iy0 = ((region_page_rect.y0 * sy).floor().max(0.0) as u32).min(rgb.height() - 1);
-            let ix1 = ((region_page_rect.x1 * sx).ceil() as u32).clamp(ix0 + 1, rgb.width());
-            let iy1 = ((region_page_rect.y1 * sy).ceil() as u32).clamp(iy0 + 1, rgb.height());
+            let ix0 = ((clipped_rect.x0 * sx).floor().max(0.0) as u32).min(rgb.width() - 1);
+            let iy0 = ((clipped_rect.y0 * sy).floor().max(0.0) as u32).min(rgb.height() - 1);
+            let ix1 = ((clipped_rect.x1 * sx).ceil().max((ix0 + 1) as f64) as u32).min(rgb.width());
+            let iy1 = ((clipped_rect.y1 * sy).ceil().max((iy0 + 1) as f64) as u32).min(rgb.height());
             let crop = image::GenericImageView::view(&rgb, ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
             let sample = sample_deep_ink_and_paper(&crop);
 
-            let (recognized_text, conf) = if *erase_only {
-                (String::new(), 1.0)
-            } else if let Some(ocr) = ocr_engine.as_ref() {
-                if crop.height() > 68 {
-                    match ocr.detect_and_recognize(&crop) {
-                        Ok((lines, _)) if !lines.is_empty() => {
-                            let avg_c =
-                                lines.iter().map(|l| l.confidence).sum::<f32>() / lines.len() as f32;
-                            let joined = lines
-                                .into_iter()
-                                .map(|l| l.text)
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            (joined, avg_c)
-                        }
-                        _ => ocr.recognize_line_crop(&crop).unwrap_or((String::new(), 0.9)),
+            let geom = ParagraphGeometry::from_page_rect(clipped_rect);
+            if *erase_only {
+                let blk = EditableBlock {
+                    id: BlockId(0),
+                    engine: BlockEngineKind::ScannedImage,
+                    capability: EditCapability::ScanEditable,
+                    source: SourceAnchor::ScanRegion {
+                        page_index: key.page_index,
+                        original_bounds: clipped_rect,
+                        hidden_ocr_glyph_ids: paired_hidden,
+                        ocr_confidence: 1.0,
+                    },
+                    original_content: BlockContent::Deleted,
+                    original_geometry: geom,
+                    current: BlockContent::Deleted,
+                    geometry: geom,
+                    scan_params: ScanRepairParams::default(),
+                    z_order: 0,
+                    dirty: true,
+                    version: 1,
+                };
+                return WorkerResultPayload::RegionErase { block: blk };
+            }
+
+            // R2-B5: Only explicit `erase_only` may erase without recognized text!
+            let ocr = ocr_engine.as_ref().unwrap();
+            let ocr_outcome = if crop.height() > 68 {
+                match ocr.detect_and_recognize(&crop) {
+                    Ok((lines, _)) if !lines.is_empty() => {
+                        let avg_c =
+                            lines.iter().map(|l| l.confidence).sum::<f32>() / lines.len() as f32;
+                        let joined = lines
+                            .into_iter()
+                            .map(|l| l.text)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        Ok((joined, avg_c))
                     }
-                } else {
-                    ocr.recognize_line_crop(&crop).unwrap_or((String::new(), 0.9))
+                    _ => ocr.recognize_line_crop(&crop),
                 }
             } else {
-                (String::new(), 1.0)
+                ocr.recognize_line_crop(&crop)
             };
 
-            let est_fs = (region_page_rect.height().min(28.0) * 0.72).clamp(9.0, 32.0);
-            let geom = ParagraphGeometry::from_page_rect(*region_page_rect);
-            let content = if *erase_only {
-                BlockContent::Deleted
-            } else {
-                BlockContent::Text {
-                    spans: vec![RichSpan {
-                        text: recognized_text,
-                        font_family: "SimSun".to_string(),
-                        font_size_pt: (est_fs * 2.0).round() * 0.5,
-                        color: sample.ink_color,
-                        bold: sample.is_bold,
-                        italic: false,
-                    }],
-                    line_height_factor: 1.3,
-                    alignment: TextAlignment::Left,
-                    auto_shrink: false,
+            let (recognized_text, conf) = match ocr_outcome {
+                Ok((txt, c)) if !txt.trim().is_empty() => (txt, c),
+                _ => {
+                    return WorkerResultPayload::RegionOcrFailed(
+                        "选区内未识别到可编辑文字，未修改原页面（如需擦除底纹请切换「直接擦除」模式）".into(),
+                    );
                 }
+            };
+
+            let est_fs = (clipped_rect.height().min(28.0) * 0.72).clamp(9.0, 32.0);
+            let content = BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: recognized_text,
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: (est_fs * 2.0).round() * 0.5,
+                    color: sample.ink_color,
+                    bold: sample.is_bold,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
             };
 
             let blk = EditableBlock {
@@ -611,7 +661,7 @@ fn execute_job(
                 capability: EditCapability::ScanEditable,
                 source: SourceAnchor::ScanRegion {
                     page_index: key.page_index,
-                    original_bounds: *region_page_rect,
+                    original_bounds: clipped_rect,
                     hidden_ocr_glyph_ids: paired_hidden,
                     ocr_confidence: conf,
                 },
@@ -621,12 +671,12 @@ fn execute_job(
                 geometry: geom,
                 scan_params: ScanRepairParams::default(),
                 z_order: 0,
-                dirty: true,
-                version: 1,
+                dirty: false,
+                version: 0,
             };
-            WorkerResultPayload::RegionBlock {
+            WorkerResultPayload::RegionRecognized {
                 block: blk,
-                erase_only: *erase_only,
+                session_token: *session_token,
             }
         }
     }

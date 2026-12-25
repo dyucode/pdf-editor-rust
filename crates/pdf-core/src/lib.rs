@@ -20,6 +20,8 @@ pub enum PdfCoreError {
     Io(#[from] std::io::Error),
     #[error("External file modified on disk before save")]
     ExternalModification,
+    #[error("Save request superseded by a newer save to the same destination")]
+    SupersededSave,
     #[error("Encrypted PDF requires password or unsupported cipher: {0}")]
     Encrypted(String),
 }

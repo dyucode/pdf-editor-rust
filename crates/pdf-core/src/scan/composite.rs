@@ -7,7 +7,8 @@ use image::{GenericImageView, Rgb, RgbImage, Rgba, RgbaImage};
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 
-use crate::content::interpreter::extract_page_box_spec;
+use crate::content::interpreter::{extract_page_box_spec, interpret_page};
+use crate::content::rewrite::isolate_page_initial_graphics_state;
 use crate::content::xobjects::{
     get_inherited_resources, get_page_content_stream_ids, resolve_dict, resolve_obj,
     resolve_page_object_id,
@@ -206,6 +207,10 @@ pub fn render_scan_edits_preview_from_source(
     }
 
     let (iw, ih) = (source_page_rgb.width(), source_page_rgb.height());
+    if iw == 0 || ih == 0 {
+        return working;
+    }
+    let page_domain = RectPt::new(0.0, 0.0, page_width_pt.max(1.0), page_height_pt.max(1.0));
     let sx = iw as f64 / page_width_pt.max(1.0);
     let sy = ih as f64 / page_height_pt.max(1.0);
     let res = EffectiveScanResolution::from_image_and_page(iw, ih, page_width_pt, page_height_pt);
@@ -223,15 +228,21 @@ pub fn render_scan_edits_preview_from_source(
             } => Some(*original_bounds),
             SourceAnchor::Inserted { .. } => None,
         };
-        let Some(ob) = orig_rect else {
+        let Some(raw_ob) = orig_rect else {
+            continue;
+        };
+        let Some(ob) = raw_ob.intersection(&page_domain) else {
             continue;
         };
 
         let pad_px = (blk.scan_params.mask_dilation_px as u32 + 12).max(12);
-        let ex0 = (ob.x0 * sx).floor().max(0.0) as u32;
-        let ey0 = (ob.y0 * sy).floor().max(0.0) as u32;
-        let ex1 = (ob.x1 * sx).ceil().clamp((ex0 + 1) as f64, iw as f64) as u32;
-        let ey1 = (ob.y1 * sy).ceil().clamp((ey0 + 1) as f64, ih as f64) as u32;
+        let ex0 = ((ob.x0 * sx).floor().max(0.0) as u32).min(iw - 1);
+        let ey0 = ((ob.y0 * sy).floor().max(0.0) as u32).min(ih - 1);
+        let ex1 = ((ob.x1 * sx).ceil().max((ex0 + 1) as f64) as u32).min(iw);
+        let ey1 = ((ob.y1 * sy).ceil().max((ey0 + 1) as f64) as u32).min(ih);
+        if ex1 <= ex0 || ey1 <= ey0 {
+            continue;
+        }
 
         let cx0 = ex0.saturating_sub(pad_px);
         let cy0 = ey0.saturating_sub(pad_px);
@@ -277,6 +288,9 @@ pub fn render_scan_edits_preview_from_source(
             blk.scan_params.grain_seed ^ blk.id.0,
         );
         let page_rect = blk.geometry.page_bounds();
+        if page_rect.intersection(&page_domain).is_none() {
+            continue;
+        }
         let ox = (page_rect.x0 * sx).round().max(0.0) as u32;
         let oy = (page_rect.y0 * sy).round().max(0.0) as u32;
 
@@ -306,25 +320,38 @@ pub fn render_scan_edits_preview_from_source(
     working
 }
 
-fn detect_page_dominant_image_colorspace(doc: &Document, page_id: lopdf::ObjectId) -> &'static str {
-    let res = get_inherited_resources(doc, page_id);
-    if let Ok(xobj) = res.get(b"XObject") {
-        if let Some(xdict) = resolve_dict(doc, xobj) {
-            for (_, v) in xdict.iter() {
-                if let Object::Stream(s) = resolve_obj(doc, v) {
-                    if s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) == Some(b"Image")
-                    {
-                        if s.dict
-                            .get(b"ColorSpace")
-                            .ok()
-                            .and_then(|o| o.as_name().ok())
-                            == Some(b"DeviceGray")
-                        {
-                            return "DeviceGray";
-                        }
+fn select_patch_colorspace(
+    doc: &Document,
+    page_index: u32,
+    cluster_pt: &RectPt,
+    sub: &RgbImage,
+) -> &'static str {
+    let has_chromatic = sub
+        .pixels()
+        .any(|p| p.0[0].abs_diff(p.0[1]) > 2 || p.0[1].abs_diff(p.0[2]) > 2);
+    if has_chromatic {
+        return "DeviceRGB";
+    }
+    if let Ok(ip) = interpret_page(doc, page_index) {
+        let mut saw_overlapping_gray = false;
+        for im in &ip.images {
+            if im.page_bounds.intersects(cluster_pt) {
+                if let Ok(Object::Stream(s)) = doc.get_object(im.xobject_id) {
+                    let cs = s
+                        .dict
+                        .get(b"ColorSpace")
+                        .ok()
+                        .and_then(|o| resolve_obj(doc, o).as_name().ok());
+                    if cs == Some(b"DeviceGray") {
+                        saw_overlapping_gray = true;
+                    } else {
+                        return "DeviceRGB";
                     }
                 }
             }
+        }
+        if saw_overlapping_gray {
+            return "DeviceGray";
         }
     }
     "DeviceRGB"
@@ -361,7 +388,8 @@ pub fn composite_scan_edits_onto_page(
         catalog,
     );
 
-    // 2. Partition edited scan blocks into tight, non-origin-polluted connected patch rectangles (fixes B5!)
+    // 2. Partition edited scan blocks into tight, non-origin-polluted connected patch rectangles (fixes B5 & R2-M7!)
+    let page_domain = RectPt::new(0.0, 0.0, page_w_pt.max(1.0), page_h_pt.max(1.0));
     let mut patch_clusters: Vec<RectPt> = Vec::new();
     for (blk, _) in blocks_in_z_order {
         let mut r = blk.geometry.page_bounds();
@@ -374,23 +402,26 @@ pub fn composite_scan_edits_onto_page(
         {
             r = r.union(original_bounds);
         }
-        let expanded = RectPt::new(
-            (r.x0 - 4.0).clamp(0.0, (page_w_pt - 1.0).max(0.0)),
-            (r.y0 - 4.0).clamp(0.0, (page_h_pt - 1.0).max(0.0)),
-            (r.x1 + 4.0).clamp(1.0, page_w_pt.max(1.0)),
-            (r.y1 + 4.0).clamp(1.0, page_h_pt.max(1.0)),
-        );
-        if let Some(existing) = patch_clusters.iter_mut().find(|c| c.intersects(&expanded)) {
-            *existing = existing.union(&expanded);
+        let Some(clipped) = r.expand(4.0).intersection(&page_domain) else {
+            continue;
+        };
+        if let Some(existing) = patch_clusters.iter_mut().find(|c| c.intersects(&clipped)) {
+            *existing = existing.union(&clipped);
         } else {
-            patch_clusters.push(expanded);
+            patch_clusters.push(clipped);
         }
     }
 
+    if patch_clusters.is_empty() {
+        return Ok(());
+    }
+
     let (iw, ih) = (composited.width(), composited.height());
+    if iw == 0 || ih == 0 {
+        return Ok(());
+    }
     let sx = iw as f64 / page_w_pt.max(1.0);
     let sy = ih as f64 / page_h_pt.max(1.0);
-    let cs = detect_page_dominant_image_colorspace(doc, page_id);
 
     let mut res = get_inherited_resources(doc, page_id);
     let mut xdict: Dictionary = res
@@ -401,11 +432,15 @@ pub fn composite_scan_edits_onto_page(
     let mut overlay_ops = Vec::new();
 
     for cluster_pt in patch_clusters {
-        let ix0 = (cluster_pt.x0 * sx).floor().max(0.0) as u32;
-        let iy0 = (cluster_pt.y0 * sy).floor().max(0.0) as u32;
-        let ix1 = (cluster_pt.x1 * sx).ceil().clamp((ix0 + 1) as f64, iw as f64) as u32;
-        let iy1 = (cluster_pt.y1 * sy).ceil().clamp((iy0 + 1) as f64, ih as f64) as u32;
+        let ix0 = ((cluster_pt.x0 * sx).floor().max(0.0) as u32).min(iw - 1);
+        let iy0 = ((cluster_pt.y0 * sy).floor().max(0.0) as u32).min(ih - 1);
+        let ix1 = ((cluster_pt.x1 * sx).ceil().max((ix0 + 1) as f64) as u32).min(iw);
+        let iy1 = ((cluster_pt.y1 * sy).ceil().max((iy0 + 1) as f64) as u32).min(ih);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
         let sub = composited.view(ix0, iy0, ix1 - ix0, iy1 - iy0).to_image();
+        let cs = select_patch_colorspace(doc, page_index, &cluster_pt, &sub);
 
         let exact_x0_pt = ix0 as f64 / sx;
         let exact_y0_pt = iy0 as f64 / sy;
@@ -469,6 +504,7 @@ pub fn composite_scan_edits_onto_page(
         pdict.set("Resources", Object::Dictionary(res));
     }
 
+    isolate_page_initial_graphics_state(doc, page_id);
     let stream_ids = get_page_content_stream_ids(doc, page_id);
     let overlay_bytes = Content {
         operations: overlay_ops,
@@ -864,6 +900,166 @@ mod tests {
         assert!(
             found_patch_xobj,
             "Expected /FlateDecode PDF Image XObject patch on Page 1"
+        );
+    }
+
+    #[test]
+    fn test_r2_offpage_marquee_hybrid_gray_rgb_and_nonidentity_ctm() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let warm_rgb = make_warm_grainy_paper(300, 421, 55);
+
+        // Build a page with BOTH a tiny /DeviceGray logo XObject AND a warm RGB scan + persistent unclosed `1 0 0 1 80 50 cm`!
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let gray_logo = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 8, "Height" => 8,
+                "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+            },
+            vec![128u8; 64],
+        ));
+        let rgb_scan = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 300, "Height" => 421,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            warm_rgb.as_raw().clone(),
+        ));
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "ImLogoGray" => gray_logo, "ImMainRgb" => rgb_scan },
+        });
+        // Note: leaves persistent non-identity `1 0 0 1 80 50 cm` open at end of stream (R2-M9)!
+        let ops = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![595.into(), 0.into(), 0.into(), 842.into(), 0.into(), 0.into()],
+                ),
+                Operation::new("Do", vec![Object::Name(b"ImMainRgb".to_vec())]),
+                Operation::new("Q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![1.into(), 0.into(), 0.into(), 1.into(), 80.into(), 50.into()],
+                ),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let cid = doc.add_object(Stream::new(Dictionary::new(), ops));
+        let pid = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => cid,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![pid.into()], "Count" => 1 },
+            ),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+
+        // 1. R2-M7: Off-page scan block beyond right/bottom boundary MUST NOT panic!
+        let off_rect = RectPt::new(700.0, 900.0, 820.0, 960.0);
+        let off_blk = EditableBlock {
+            id: BlockId(91),
+            engine: BlockEngineKind::ScannedImage,
+            capability: EditCapability::ScanEditable,
+            source: SourceAnchor::ScanRegion {
+                page_index: 0,
+                original_bounds: off_rect,
+                hidden_ocr_glyph_ids: vec![],
+                ocr_confidence: 1.0,
+            },
+            original_content: BlockContent::Deleted,
+            original_geometry: ParagraphGeometry::from_page_rect(off_rect),
+            current: BlockContent::Deleted,
+            geometry: ParagraphGeometry::from_page_rect(off_rect),
+            scan_params: ScanRepairParams::default(),
+            z_order: 1,
+            dirty: true,
+            version: 1,
+        };
+        composite_scan_edits_onto_page(&mut doc, 0, &warm_rgb, &[(&off_blk, None)], &mut catalog)
+            .unwrap();
+
+        // 2. R2-M8 + R2-M9: Composite red replacement text at x=60..220, y=100..140 on the warm RGB scan!
+        // Must stay /DeviceRGB (not converted to /DeviceGray by ImLogoGray!) AND land at x=60..220 (not shifted +80,+50 by persistent cm!)
+        let edit_rect = RectPt::new(60.0, 100.0, 220.0, 140.0);
+        let spans = vec![RichSpan {
+            text: "彩色扫描修复".to_string(),
+            font_family: "SimHei".to_string(),
+            font_size_pt: 18.0,
+            color: ColorRgba::rgb(210, 15, 15),
+            bold: true,
+            italic: false,
+        }];
+        let lay = shape_paragraph(
+            &mut catalog,
+            &spans,
+            RectPt::new(0.0, 0.0, 160.0, 40.0),
+            1.3,
+            TextAlignment::Left,
+        );
+        let content = BlockContent::Text {
+            spans,
+            line_height_factor: 1.3,
+            alignment: TextAlignment::Left,
+            auto_shrink: false,
+        };
+        let valid_blk = EditableBlock {
+            id: BlockId(92),
+            engine: BlockEngineKind::ScannedImage,
+            capability: EditCapability::ScanEditable,
+            source: SourceAnchor::ScanRegion {
+                page_index: 0,
+                original_bounds: edit_rect,
+                hidden_ocr_glyph_ids: vec![],
+                ocr_confidence: 0.99,
+            },
+            original_content: content.clone(),
+            original_geometry: ParagraphGeometry::from_page_rect(edit_rect),
+            current: content,
+            geometry: ParagraphGeometry::from_page_rect(edit_rect),
+            scan_params: ScanRepairParams {
+                scan_realism: 0.0,
+                ..Default::default()
+            },
+            z_order: 2,
+            dirty: true,
+            version: 1,
+        };
+        composite_scan_edits_onto_page(
+            &mut doc,
+            0,
+            &warm_rgb,
+            &[(&valid_blk, Some(&lay))],
+            &mut catalog,
+        )
+        .unwrap();
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+        let rendered =
+            crate::rendering::PageRenderer::render_full_page_pdf_bytes(&pdf_bytes, 0, 72.0)
+                .unwrap();
+        let mut saw_red_at_intended_coords = false;
+        for y in 100..138 {
+            for x in 60..138 {
+                let idx = ((y * rendered.width + x) * 4) as usize;
+                if rendered.pixels[idx] > 165 && rendered.pixels[idx + 1] < 80 {
+                    saw_red_at_intended_coords = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_red_at_intended_coords,
+            "R2-M8/M9 failure: red scan replacement was converted to grayscale or shifted by persistent page CTM!"
         );
     }
 }

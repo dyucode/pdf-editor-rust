@@ -87,6 +87,18 @@ impl RectPt {
         self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
     }
 
+    pub fn intersection(&self, other: &RectPt) -> Option<RectPt> {
+        let x0 = self.x0.max(other.x0);
+        let y0 = self.y0.max(other.y0);
+        let x1 = self.x1.min(other.x1);
+        let y1 = self.y1.min(other.y1);
+        if x1 > x0 && y1 > y0 {
+            Some(RectPt { x0, y0, x1, y1 })
+        } else {
+            None
+        }
+    }
+
     pub fn union(&self, other: &RectPt) -> RectPt {
         RectPt::new(
             self.x0.min(other.x0),

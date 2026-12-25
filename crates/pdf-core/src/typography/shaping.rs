@@ -5,7 +5,7 @@ use crate::document::{ColorRgba, RichSpan, TextAlignment};
 use crate::geometry::RectPt;
 
 use super::caret::CaretStop;
-use super::font_match::FontCatalog;
+use super::font_match::{FontCatalog, FontFaceKey};
 use super::paragraph::{
     LineLayout, OverflowInfo, ParagraphLayout, ParagraphLayoutMode, PositionedGlyph, TextCluster,
 };
@@ -16,6 +16,39 @@ fn is_closing_kinsoku(ch: char) -> bool {
 
 fn is_opening_kinsoku(ch: char) -> bool {
     "（《【“‘([{".contains(ch)
+}
+
+#[derive(Clone)]
+struct ClusterGlyphPiece {
+    face_key: FontFaceKey,
+    orig_gid: u16,
+    x_offset_pt: f64,
+    y_offset_pt: f64,
+    advance_pt: f64,
+    font_size_pt: f64,
+    color: ColorRgba,
+    syn_bold: bool,
+    syn_italic: bool,
+}
+
+#[derive(Clone)]
+struct ShapedCluster {
+    global_range: std::ops::Range<usize>,
+    text: String,
+    pieces: Vec<ClusterGlyphPiece>,
+}
+
+impl ShapedCluster {
+    fn advance_pt(&self) -> f64 {
+        self.pieces.iter().map(|p| p.advance_pt).sum()
+    }
+
+    fn max_font_size(&self, fallback: f64) -> f64 {
+        self.pieces
+            .iter()
+            .map(|p| p.font_size_pt)
+            .fold(fallback, f64::max)
+    }
 }
 
 pub fn shape_paragraph(
@@ -52,6 +85,7 @@ pub fn shape_paragraph(
                 bottom_y_pt: 14.0,
             }],
             overflow: None,
+            missing_characters: Vec::new(),
         };
     }
 
@@ -63,7 +97,6 @@ pub fn shape_paragraph(
     let lh_factor = line_height_factor.clamp(1.0, 3.0);
     let base_line_h = (dominant_size * lh_factor).max(dominant_size * 1.05);
 
-    // Pre-match font families BEFORE borrowing `catalog.font_system` mutably for Buffer
     let mut matched_families: Vec<String> = Vec::with_capacity(spans.len());
     for sp in spans {
         let m = catalog.match_pdf_font(&sp.font_family, sp.bold, sp.italic, &sp.text);
@@ -71,15 +104,10 @@ pub fn shape_paragraph(
     }
 
     let mut plain_text = String::new();
-    let mut span_byte_ranges = Vec::with_capacity(spans.len());
     for sp in spans {
-        let start = plain_text.len();
         plain_text.push_str(&sp.text);
-        span_byte_ranges.push(start..plain_text.len());
     }
 
-    // Shape raw glyphs via cosmic-text with infinite width per hard-newline paragraph first so we
-    // control exact Kinsoku CJK + Latin wrapping, alignment, and per-span metrics deterministically!
     let mut buffer = Buffer::new(
         &mut catalog.font_system,
         Metrics::new(dominant_size as f32, base_line_h as f32),
@@ -120,24 +148,6 @@ pub fn shape_paragraph(
     );
     buffer.shape_until_scroll(&mut catalog.font_system, false);
 
-    // Extract shaped glyph atoms per hard-newline paragraph (`buffer.lines`)
-    #[derive(Clone)]
-    struct ShapedAtom {
-        face_key: super::font_match::FontFaceKey,
-        orig_gid: u16,
-        global_range: std::ops::Range<usize>,
-        text: String,
-        x_offset_pt: f64,
-        y_offset_pt: f64,
-        advance_pt: f64,
-        font_size_pt: f64,
-        color: ColorRgba,
-        syn_bold: bool,
-        syn_italic: bool,
-    }
-
-    let fallback_key = catalog.ordered_keys[0];
-    let mut hard_paragraphs: Vec<(std::ops::Range<usize>, bool, Vec<ShapedAtom>)> = Vec::new();
     let mut line_byte_starts: Vec<(usize, usize, bool)> = Vec::new();
     {
         let mut cursor = 0usize;
@@ -150,88 +160,114 @@ pub fn shape_paragraph(
         }
     }
 
-    let mut raw_runs_by_line: Vec<Vec<ShapedAtom>> = vec![Vec::new(); line_byte_starts.len()];
+    let mut missing_characters: Vec<char> = Vec::new();
+    let mut clusters_by_line: Vec<Vec<ShapedCluster>> = vec![Vec::new(); line_byte_starts.len()];
+
     for run in buffer.layout_runs() {
         let li = run.line_i;
         if li >= line_byte_starts.len() {
             continue;
         }
         let (line_global_start, line_global_end, _) = line_byte_starts[li];
-        let mut last_emitted_cluster: Option<std::ops::Range<usize>> = None;
+        let line_clusters = &mut clusters_by_line[li];
 
         for g in run.glyphs.iter() {
             let g_start = (line_global_start + g.start).min(line_global_end);
             let g_end = (line_global_start + g.end).min(line_global_end).max(g_start);
             let raw_cluster_str = &plain_text[g_start..g_end];
-            // M5: Emit logical Unicode string only on the first glyph of a multi-glyph cluster!
-            let cluster_str = if last_emitted_cluster.as_ref() == Some(&(g_start..g_end)) {
-                String::new()
-            } else {
-                last_emitted_cluster = Some(g_start..g_end);
-                raw_cluster_str.to_string()
-            };
             let span_idx = g.metadata.min(spans.len() - 1);
             let sp = &spans[span_idx];
 
-            // M4: Ensure every shaped glyph maps to a verified registered face & non-zero glyph ID!
-            let (face_key, verified_gid, face_has_bold, face_has_italic) = match catalog
+            let mut resolved_pieces: Vec<ClusterGlyphPiece> = Vec::new();
+
+            if let Some(fe) = catalog
                 .face_by_fontdb(g.font_id)
                 .filter(|_| g.glyph_id != 0)
             {
-                Some(fe) => (fe.key, g.glyph_id, fe.bold, fe.italic),
-                None => {
-                    let probe_ch = raw_cluster_str.chars().next().unwrap_or(' ');
-                    catalog
-                        .resolve_verified_glyph(&sp.font_family, probe_ch)
-                        .or_else(|| catalog.resolve_verified_glyph("", ' '))
-                        .unwrap_or((fallback_key, 1, false, false))
+                resolved_pieces.push(ClusterGlyphPiece {
+                    face_key: fe.key,
+                    orig_gid: g.glyph_id,
+                    x_offset_pt: (g.x_offset * g.font_size) as f64,
+                    y_offset_pt: (g.y_offset * g.font_size) as f64,
+                    advance_pt: g.w as f64,
+                    font_size_pt: sp.font_size_pt,
+                    color: sp.color,
+                    syn_bold: sp.bold && !fe.bold,
+                    syn_italic: sp.italic && !fe.italic,
+                });
+            } else {
+                // R2-M1: Reshape affected cluster character-by-character against verified embeddable faces!
+                // Never silently substitute space ' ' or arbitrary GID 1 when coverage is missing!
+                for ch in raw_cluster_str.chars() {
+                    if let Some((fkey, vgid, adv_em, fbold, fitalic)) =
+                        catalog.resolve_verified_glyph_with_advance(&sp.font_family, ch)
+                    {
+                        resolved_pieces.push(ClusterGlyphPiece {
+                            face_key: fkey,
+                            orig_gid: vgid,
+                            x_offset_pt: 0.0,
+                            y_offset_pt: 0.0,
+                            advance_pt: adv_em * sp.font_size_pt,
+                            font_size_pt: sp.font_size_pt,
+                            color: sp.color,
+                            syn_bold: sp.bold && !fbold,
+                            syn_italic: sp.italic && !fitalic,
+                        });
+                    } else if !ch.is_control() && !missing_characters.contains(&ch) {
+                        missing_characters.push(ch);
+                    }
                 }
-            };
+            }
 
-            raw_runs_by_line[li].push(ShapedAtom {
-                face_key,
-                orig_gid: verified_gid,
+            if resolved_pieces.is_empty() {
+                continue;
+            }
+
+            // R2-M2: Group continuation glyphs sharing the exact same source byte range into ONE logical ShapedCluster!
+            if let Some(last_cl) = line_clusters.last_mut() {
+                if last_cl.global_range == (g_start..g_end) {
+                    last_cl.pieces.extend(resolved_pieces);
+                    continue;
+                }
+            }
+
+            line_clusters.push(ShapedCluster {
                 global_range: g_start..g_end,
-                text: cluster_str,
-                x_offset_pt: (g.x_offset * g.font_size) as f64,
-                y_offset_pt: (g.y_offset * g.font_size) as f64,
-                advance_pt: g.w as f64,
-                font_size_pt: sp.font_size_pt,
-                color: sp.color,
-                syn_bold: sp.bold && !face_has_bold,
-                syn_italic: sp.italic && !face_has_italic,
+                text: raw_cluster_str.to_string(),
+                pieces: resolved_pieces,
             });
         }
     }
 
+    let mut hard_paragraphs: Vec<(std::ops::Range<usize>, bool, Vec<ShapedCluster>)> = Vec::new();
     for (li, (start, end, has_nl)) in line_byte_starts.into_iter().enumerate() {
-        hard_paragraphs.push((start..end, has_nl, std::mem::take(&mut raw_runs_by_line[li])));
+        hard_paragraphs.push((
+            start..end,
+            has_nl,
+            std::mem::take(&mut clusters_by_line[li]),
+        ));
     }
 
-    // Wrap each hard paragraph into visual lines within `box_w`, enforcing word breaks & Kinsoku CJK rules
-    let mut wrapped_lines_atoms: Vec<(std::ops::Range<usize>, bool, Vec<ShapedAtom>)> = Vec::new();
+    // Wrap each hard paragraph into visual lines within `box_w` at logical cluster boundaries
+    let mut wrapped_lines: Vec<(std::ops::Range<usize>, bool, Vec<ShapedCluster>)> = Vec::new();
 
-    for (para_range, ended_hard, atoms) in hard_paragraphs {
-        if atoms.is_empty() {
-            wrapped_lines_atoms.push((para_range, ended_hard, Vec::new()));
+    for (para_range, ended_hard, clusters_in_para) in hard_paragraphs {
+        if clusters_in_para.is_empty() {
+            wrapped_lines.push((para_range, ended_hard, Vec::new()));
             continue;
         }
 
-        // Group atoms into breakable units:
-        // - contiguous ASCII alphanumeric/symbol word stays together as one unit
-        // - CJK / space is individual unit
-        // - attach closing Kinsoku punctuation to preceding unit and opening Kinsoku to following unit!
-        let mut units: Vec<Vec<ShapedAtom>> = Vec::new();
+        let mut units: Vec<Vec<ShapedCluster>> = Vec::new();
         let mut i = 0;
-        while i < atoms.len() {
-            let first_ch = atoms[i].text.chars().next().unwrap_or(' ');
+        while i < clusters_in_para.len() {
+            let first_ch = clusters_in_para[i].text.chars().next().unwrap_or(' ');
             if first_ch.is_ascii_alphanumeric() || "_./:@#+-".contains(first_ch) {
-                let mut word = vec![atoms[i].clone()];
+                let mut word = vec![clusters_in_para[i].clone()];
                 i += 1;
-                while i < atoms.len() {
-                    let ch = atoms[i].text.chars().next().unwrap_or(' ');
+                while i < clusters_in_para.len() {
+                    let ch = clusters_in_para[i].text.chars().next().unwrap_or(' ');
                     if ch.is_ascii_alphanumeric() || "_./:@#+-".contains(ch) {
-                        word.push(atoms[i].clone());
+                        word.push(clusters_in_para[i].clone());
                         i += 1;
                     } else {
                         break;
@@ -239,17 +275,17 @@ pub fn shape_paragraph(
                 }
                 units.push(word);
             } else {
-                units.push(vec![atoms[i].clone()]);
+                units.push(vec![clusters_in_para[i].clone()]);
                 i += 1;
             }
         }
 
-        // Merge opening Kinsoku forward into next unit
+        // Merge opening Kinsoku forward
         let mut k = 0;
         while k + 1 < units.len() {
             let last_ch = units[k]
                 .last()
-                .and_then(|a| a.text.chars().last())
+                .and_then(|c| c.text.chars().last())
                 .unwrap_or(' ');
             if is_opening_kinsoku(last_ch) {
                 let next_u = units.remove(k + 1);
@@ -258,16 +294,16 @@ pub fn shape_paragraph(
                 k += 1;
             }
         }
-        // Merge closing Kinsoku backward into preceding non-whitespace unit
+        // Merge closing Kinsoku backward
         let mut m = 1;
         while m < units.len() {
             let first_ch = units[m]
                 .first()
-                .and_then(|a| a.text.chars().next())
+                .and_then(|c| c.text.chars().next())
                 .unwrap_or(' ');
             let prev_is_space = units[m - 1]
                 .last()
-                .is_some_and(|a| a.text.trim().is_empty());
+                .is_some_and(|c| c.text.trim().is_empty());
             if is_closing_kinsoku(first_ch) && !prev_is_space {
                 let cur_u = units.remove(m);
                 units[m - 1].extend(cur_u);
@@ -276,19 +312,18 @@ pub fn shape_paragraph(
             }
         }
 
-        let mut cur_atoms: Vec<ShapedAtom> = Vec::new();
+        let mut cur_line: Vec<ShapedCluster> = Vec::new();
         let mut cur_w = 0.0f64;
 
         for unit in units {
-            // Skip leading ASCII space at start of a soft-wrapped line
-            if cur_atoms.is_empty() && unit.len() == 1 && unit[0].text == " " {
+            if cur_line.is_empty() && unit.len() == 1 && unit[0].text == " " {
                 continue;
             }
-            let unit_w: f64 = unit.iter().map(|a| a.advance_pt).sum();
-            if !cur_atoms.is_empty() && cur_w + unit_w > box_w {
-                let l_start = cur_atoms.first().unwrap().global_range.start;
-                let l_end = cur_atoms.last().unwrap().global_range.end;
-                wrapped_lines_atoms.push((l_start..l_end, false, std::mem::take(&mut cur_atoms)));
+            let unit_w: f64 = unit.iter().map(ShapedCluster::advance_pt).sum();
+            if !cur_line.is_empty() && cur_w + unit_w > box_w {
+                let l_start = cur_line.first().unwrap().global_range.start;
+                let l_end = cur_line.last().unwrap().global_range.end;
+                wrapped_lines.push((l_start..l_end, false, std::mem::take(&mut cur_line)));
                 cur_w = 0.0;
 
                 if unit.len() == 1 && unit[0].text == " " {
@@ -296,35 +331,34 @@ pub fn shape_paragraph(
                 }
             }
 
-            // If single oversized unit exceeds empty line box_w, split atom-by-atom
-            if cur_atoms.is_empty() && unit_w > box_w && unit.len() > 1 {
-                for atom in unit {
-                    if !cur_atoms.is_empty() && cur_w + atom.advance_pt > box_w {
-                        let ls = cur_atoms.first().unwrap().global_range.start;
-                        let le = cur_atoms.last().unwrap().global_range.end;
-                        wrapped_lines_atoms.push((ls..le, false, std::mem::take(&mut cur_atoms)));
+            if cur_line.is_empty() && unit_w > box_w && unit.len() > 1 {
+                for cl in unit {
+                    let cw = cl.advance_pt();
+                    if !cur_line.is_empty() && cur_w + cw > box_w {
+                        let ls = cur_line.first().unwrap().global_range.start;
+                        let le = cur_line.last().unwrap().global_range.end;
+                        wrapped_lines.push((ls..le, false, std::mem::take(&mut cur_line)));
                         cur_w = 0.0;
                     }
-                    cur_w += atom.advance_pt;
-                    cur_atoms.push(atom);
+                    cur_w += cw;
+                    cur_line.push(cl);
                 }
             } else {
                 cur_w += unit_w;
-                cur_atoms.extend(unit);
+                cur_line.extend(unit);
             }
         }
 
-        if !cur_atoms.is_empty() {
-            let ls = cur_atoms.first().unwrap().global_range.start;
-            let le = cur_atoms.last().unwrap().global_range.end;
-            wrapped_lines_atoms.push((ls..le, ended_hard, cur_atoms));
+        if !cur_line.is_empty() {
+            let ls = cur_line.first().unwrap().global_range.start;
+            let le = cur_line.last().unwrap().global_range.end;
+            wrapped_lines.push((ls..le, ended_hard, cur_line));
         } else {
-            wrapped_lines_atoms.push((para_range.end..para_range.end, ended_hard, Vec::new()));
+            wrapped_lines.push((para_range.end..para_range.end, ended_hard, Vec::new()));
         }
     }
 
-    // Position lines, glyphs, clusters, carets, and compute overflow
-    let mut lines = Vec::with_capacity(wrapped_lines_atoms.len());
+    let mut lines = Vec::with_capacity(wrapped_lines.len());
     let mut glyphs = Vec::new();
     let mut clusters = Vec::new();
     let mut carets = Vec::new();
@@ -332,11 +366,10 @@ pub fn shape_paragraph(
     let mut cur_top_y = 0.0f64;
     let mut hidden_line_count = 0usize;
 
-    for (line_idx, (l_range, ended_hard, line_atoms)) in wrapped_lines_atoms.into_iter().enumerate()
-    {
-        let line_max_fs = line_atoms
+    for (line_idx, (l_range, ended_hard, line_cls)) in wrapped_lines.into_iter().enumerate() {
+        let line_max_fs = line_cls
             .iter()
-            .map(|a| a.font_size_pt)
+            .map(|c| c.max_font_size(dominant_size))
             .fold(dominant_size, f64::max);
         let line_h = (line_max_fs * lh_factor).max(line_max_fs * 1.05);
         let baseline_y = cur_top_y + line_max_fs * 0.84;
@@ -346,10 +379,9 @@ pub fn shape_paragraph(
             hidden_line_count += 1;
         }
 
-        // Trim trailing space width for alignment calculations
-        let natural_w: f64 = line_atoms.iter().map(|a| a.advance_pt).sum();
-        let trimmed_w: f64 = if line_atoms.last().is_some_and(|a| a.text == " ") {
-            (natural_w - line_atoms.last().unwrap().advance_pt).max(0.0)
+        let natural_w: f64 = line_cls.iter().map(ShapedCluster::advance_pt).sum();
+        let trimmed_w: f64 = if line_cls.last().is_some_and(|c| c.text == " ") {
+            (natural_w - line_cls.last().unwrap().advance_pt()).max(0.0)
         } else {
             natural_w
         };
@@ -362,11 +394,11 @@ pub fn shape_paragraph(
 
         let extra_per_gap = if alignment == TextAlignment::Justify
             && !ended_hard
-            && line_atoms.len() > 2
+            && line_cls.len() > 2
             && trimmed_w > box_w * 0.65
             && trimmed_w < box_w
         {
-            (box_w - trimmed_w) / ((line_atoms.len() - 1) as f64)
+            (box_w - trimmed_w) / ((line_cls.len() - 1) as f64)
         } else {
             0.0
         };
@@ -380,50 +412,66 @@ pub fn shape_paragraph(
             bottom_y_pt: bottom_y,
         });
 
-        for (ai, atom) in line_atoms.iter().enumerate() {
-            let adv = atom.advance_pt + if ai + 1 < line_atoms.len() { extra_per_gap } else { 0.0 };
-            glyphs.push(PositionedGlyph {
-                face_key: atom.face_key,
-                original_gid: atom.orig_gid,
-                cluster_byte_range: atom.global_range.clone(),
-                unicode_cluster: atom.text.clone(),
-                x_pt: x,
-                baseline_y_pt: baseline_y,
-                x_offset_pt: atom.x_offset_pt,
-                y_offset_pt: atom.y_offset_pt,
-                advance_pt: adv,
-                font_size_pt: atom.font_size_pt,
-                color: atom.color,
-                synthetic_bold: atom.syn_bold,
-                synthetic_italic: atom.syn_italic,
-                line_index: line_idx,
-            });
+        for (ci, cl) in line_cls.iter().enumerate() {
+            let cl_extra = if ci + 1 < line_cls.len() {
+                extra_per_gap
+            } else {
+                0.0
+            };
+            let cl_adv = cl.advance_pt() + cl_extra;
+            let piece_count = cl.pieces.len();
+            let mut piece_x = x;
+
+            for (pi, piece) in cl.pieces.iter().enumerate() {
+                let p_adv = piece.advance_pt + if pi + 1 == piece_count { cl_extra } else { 0.0 };
+                glyphs.push(PositionedGlyph {
+                    face_key: piece.face_key,
+                    original_gid: piece.orig_gid,
+                    cluster_byte_range: cl.global_range.clone(),
+                    unicode_cluster: cl.text.clone(),
+                    is_cluster_start: pi == 0,
+                    is_cluster_end: pi + 1 == piece_count,
+                    cluster_glyph_count: piece_count,
+                    x_pt: piece_x,
+                    baseline_y_pt: baseline_y,
+                    x_offset_pt: piece.x_offset_pt,
+                    y_offset_pt: piece.y_offset_pt,
+                    advance_pt: p_adv,
+                    font_size_pt: piece.font_size_pt,
+                    color: piece.color,
+                    synthetic_bold: piece.syn_bold,
+                    synthetic_italic: piece.syn_italic,
+                    line_index: line_idx,
+                });
+                piece_x += p_adv;
+            }
+
+            // R2-M2: Emit TextCluster and grapheme CaretStops ONCE per logical cluster!
             clusters.push(TextCluster {
-                byte_range: atom.global_range.clone(),
-                text: atom.text.clone(),
+                byte_range: cl.global_range.clone(),
+                text: cl.text.clone(),
                 line_index: line_idx,
                 x0_pt: x,
-                x1_pt: x + adv,
+                x1_pt: x + cl_adv,
                 top_y_pt: cur_top_y,
                 bottom_y_pt: bottom_y,
                 is_hard_newline: false,
             });
 
-            // Add grapheme-accurate caret stops inside multi-grapheme clusters if any
-            let slice = &plain_text[atom.global_range.clone()];
+            let slice = &plain_text[cl.global_range.clone()];
             let g_count = slice.graphemes(true).count().max(1);
             for (gi, (rel_b, g_str)) in slice.grapheme_indices(true).enumerate() {
-                let end_byte = atom.global_range.start + rel_b + g_str.len();
+                let end_byte = cl.global_range.start + rel_b + g_str.len();
                 let frac = ((gi + 1) as f64) / (g_count as f64);
                 carets.push(CaretStop {
                     byte_index: end_byte,
                     line_index: line_idx,
-                    x_pt: x + adv * frac,
+                    x_pt: x + cl_adv * frac,
                     top_y_pt: cur_top_y,
                     bottom_y_pt: bottom_y,
                 });
             }
-            x += adv;
+            x += cl_adv;
         }
 
         lines.push(LineLayout {
@@ -457,6 +505,7 @@ pub fn shape_paragraph(
         clusters,
         carets,
         overflow,
+        missing_characters,
     }
 }
 
@@ -517,8 +566,6 @@ pub fn fit_paragraph_font_scale(
     ((best_scale * 1000.0).round() / 1000.0, best_layout)
 }
 
-/// Single shared layout resolver used identically by interactive `ParagraphEditingSession`,
-/// PDF vector writeback, and scanned raster compositing (fixes M10).
 pub fn resolve_paragraph_layout(
     catalog: &mut FontCatalog,
     spans: &[RichSpan],

@@ -96,6 +96,23 @@ struct InterpreterCtx<'a> {
     images: Vec<RasterImagePlacement>,
     barrier_lines: Vec<VectorBarrierLine>,
     active_forms: HashSet<ObjectId>,
+    /// ISO 32000-1 §14.9.4 `/ActualText` marked-content stack:
+    /// `None` = non-ActualText BMC/BDC; `Some(Some(s))` = emit `s` on first glyph; `Some(None)` = continuation glyphs emit `""`.
+    actual_text_stack: Vec<Option<Option<String>>>,
+}
+
+fn decode_pdf_actual_text_string(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
+        let mut i = 2;
+        while i + 1 < bytes.len() {
+            units.push(((bytes[i] as u16) << 8) | (bytes[i + 1] as u16));
+            i += 2;
+        }
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).to_string()
+    }
 }
 
 impl<'a> InterpreterCtx<'a> {
@@ -219,6 +236,22 @@ impl<'a> InterpreterCtx<'a> {
                 }
                 "W" | "W*" => {
                     gs.has_clip = true;
+                }
+                "BMC" => {
+                    self.actual_text_stack.push(None);
+                }
+                "BDC" => {
+                    let actual = op
+                        .operands
+                        .get(1)
+                        .and_then(|o| resolve_dict(self.doc, o))
+                        .and_then(|d| d.get(b"ActualText").ok())
+                        .and_then(|o| resolve_obj(self.doc, o).as_str().ok())
+                        .map(decode_pdf_actual_text_string);
+                    self.actual_text_stack.push(actual.map(Some));
+                }
+                "EMC" => {
+                    self.actual_text_stack.pop();
                 }
                 // Text State & Matrix Operators
                 "BT" => text_matrices.reset(),
@@ -393,9 +426,14 @@ impl<'a> InterpreterCtx<'a> {
         let decoded = font.decode_bytes(bytes);
 
         let mut byte_cursor = 0usize;
-        for (raw_code, code_num, unicode) in decoded {
+        for (raw_code, code_num, raw_unicode) in decoded {
             let code_len = raw_code.len();
-            let w0 = font.glyph_width_thousandths(code_num, &unicode);
+            let (w0, glyph_width_exact) = font.glyph_width_thousandths(code_num, &raw_unicode);
+            let unicode = if let Some(Some(slot)) = self.actual_text_stack.last_mut() {
+                slot.take().unwrap_or_default()
+            } else {
+                raw_unicode
+            };
             let is_space = raw_code.as_slice() == b" ";
             let tx = ((w0 / 1000.0) * gs.text.font_size
                 + gs.text.char_space
@@ -449,7 +487,7 @@ impl<'a> InterpreterCtx<'a> {
                 text_matrix_user: user_tm,
                 stream_ctm: gs.ctm,
                 advance_text_space: tx,
-                has_authoritative_advance: font.has_authoritative_widths,
+                has_authoritative_advance: glyph_width_exact,
                 page_quad,
                 draw_sequence: seq,
             });
@@ -592,6 +630,7 @@ pub fn interpret_page(doc: &Document, page_index: u32) -> Result<InterpretedPage
         images: Vec::new(),
         barrier_lines: Vec::new(),
         active_forms: HashSet::new(),
+        actual_text_stack: Vec::new(),
     };
 
     let mut gs = GraphicsState::default();

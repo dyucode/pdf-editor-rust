@@ -95,11 +95,80 @@ fn ensure_page_owns_top_stream(doc: &mut Document, page_id: ObjectId, stream_id:
     new_sid
 }
 
+fn resolve_owned_top_stream(
+    doc: &mut Document,
+    page_id: ObjectId,
+    orig_stream_id: ObjectId,
+    owned_top_streams: &mut HashMap<ObjectId, ObjectId>,
+) -> ObjectId {
+    if let Some(&mapped) = owned_top_streams.get(&orig_stream_id) {
+        return mapped;
+    }
+    let resolved = ensure_page_owns_top_stream(doc, page_id, orig_stream_id);
+    owned_top_streams.insert(orig_stream_id, resolved);
+    resolved
+}
+
+/// Wraps the page's existing `/Contents` streams inside a balanced `q ... Q` scope so any
+/// subsequently appended net-new vector stream or scan overlay stream executes in clean initial
+/// page user space without inheriting persistent `cm` transforms or clipping paths (fixes R2-M9).
+pub fn isolate_page_initial_graphics_state(doc: &mut Document, page_id: ObjectId) {
+    let existing_ids = get_page_content_stream_ids(doc, page_id);
+    if existing_ids.is_empty() {
+        return;
+    }
+    let mut open_q_depth: i32 = 0;
+    for &sid in &existing_ids {
+        if let Ok(st) = doc.get_object(sid).and_then(|o| o.as_stream()) {
+            let raw = st
+                .decompressed_content()
+                .unwrap_or_else(|_| st.content.clone());
+            if let Ok(decoded) = Content::decode(&raw) {
+                for op in decoded.operations {
+                    if op.operator == "q" {
+                        open_q_depth += 1;
+                    } else if op.operator == "Q" && open_q_depth > 0 {
+                        open_q_depth -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let push_bytes = Content {
+        operations: vec![Operation::new("q", vec![])],
+    }
+    .encode()
+    .unwrap_or_default();
+    let pop_ops: Vec<Operation> = (0..(1 + open_q_depth.max(0)))
+        .map(|_| Operation::new("Q", vec![]))
+        .collect();
+    let pop_bytes = Content {
+        operations: pop_ops,
+    }
+    .encode()
+    .unwrap_or_default();
+
+    let push_id = doc.add_object(Stream::new(Dictionary::new(), push_bytes));
+    let pop_id = doc.add_object(Stream::new(Dictionary::new(), pop_bytes));
+
+    let mut wrapped: Vec<Object> = Vec::with_capacity(existing_ids.len() + 2);
+    wrapped.push(Object::Reference(push_id));
+    for sid in existing_ids {
+        wrapped.push(Object::Reference(sid));
+    }
+    wrapped.push(Object::Reference(pop_id));
+    if let Ok(pdict) = doc.get_dictionary_mut(page_id) {
+        pdict.set("Contents", Object::Array(wrapped));
+    }
+}
+
 fn clone_form_invocation_chain_cow(
     doc: &mut Document,
     page_id: ObjectId,
     path: &[FormInvocation],
     cow_cache: &mut HashMap<Vec<(ObjectId, usize)>, ObjectId>,
+    owned_top_streams: &mut HashMap<ObjectId, ObjectId>,
 ) -> Result<ObjectId> {
     let key: Vec<(ObjectId, usize)> = path
         .iter()
@@ -109,7 +178,8 @@ fn clone_form_invocation_chain_cow(
         return Ok(cached);
     }
 
-    let mut current_parent_stream = ensure_page_owns_top_stream(doc, page_id, path[0].parent_stream_id);
+    let mut current_parent_stream =
+        resolve_owned_top_stream(doc, page_id, path[0].parent_stream_id, owned_top_streams);
     let mut current_parent_owner_dict_id = page_id;
 
     for (depth, inv) in path.iter().enumerate() {
@@ -288,8 +358,11 @@ pub fn rewrite_page_streams(
         insertions_at_anchor: BTreeMap<usize, Vec<(crate::geometry::Affine2D, Vec<Operation>)>>,
     }
 
+    let orig_top_streams = get_page_content_stream_ids(doc, page_id);
+    let mut owned_top_streams: HashMap<ObjectId, ObjectId> = HashMap::new();
     let mut cow_cache: HashMap<Vec<(ObjectId, usize)>, ObjectId> = HashMap::new();
     let mut plans: BTreeMap<ObjectId, StreamEditPlan> = BTreeMap::new();
+    let mut net_new_page_insertions: Vec<Vec<Operation>> = Vec::new();
 
     for rep in replacements {
         let matched: Vec<&SourceGlyph> = rep
@@ -299,37 +372,25 @@ pub fn rewrite_page_streams(
             .collect();
 
         if matched.is_empty() {
-            // Pure net-new insertion on page's top stream (appended cleanly at end of stream)
             if !rep.replacement_ops_user_space.is_empty() {
-                let top_streams = get_page_content_stream_ids(doc, page_id);
-                let target_sid = if let Some(&last_sid) = top_streams.last() {
-                    ensure_page_owns_top_stream(doc, page_id, last_sid)
-                } else {
-                    let new_sid = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
-                    if let Ok(pdict) = doc.get_dictionary_mut(page_id) {
-                        pdict.set("Contents", Object::Reference(new_sid));
-                    }
-                    new_sid
-                };
-                let plan = plans.entry(target_sid).or_default();
-                plan.orig_stream_id = target_sid;
-                plan.insertions_at_anchor
-                    .entry(usize::MAX)
-                    .or_default()
-                    .push((
-                        crate::geometry::Affine2D::IDENTITY,
-                        rep.replacement_ops_user_space.clone(),
-                    ));
+                net_new_page_insertions.push(rep.replacement_ops_user_space.clone());
             }
             continue;
         }
 
-        // Partition suppression across EVERY stream/Form invocation covered by `matched` (fixes M2!)
+        // Partition suppression across EVERY stream/Form invocation covered by `matched`
+        // using cached `owned_top_streams` so sibling pages sharing `/Contents` stay 100% isolated (fixes R2-B1)!
         for g in &matched {
             let sid = if g.invocation_path.is_empty() {
-                ensure_page_owns_top_stream(doc, page_id, g.stream_id)
+                resolve_owned_top_stream(doc, page_id, g.stream_id, &mut owned_top_streams)
             } else {
-                clone_form_invocation_chain_cow(doc, page_id, &g.invocation_path, &mut cow_cache)?
+                clone_form_invocation_chain_cow(
+                    doc,
+                    page_id,
+                    &g.invocation_path,
+                    &mut cow_cache,
+                    &mut owned_top_streams,
+                )?
             };
             let plan = plans.entry(sid).or_default();
             plan.orig_stream_id = g.stream_id;
@@ -340,13 +401,14 @@ pub fn rewrite_page_streams(
         // Emit logical replacement operations once at the primary drawing-order anchor glyph
         let anchor_glyph = matched.iter().max_by_key(|g| g.draw_sequence).unwrap();
         let anchor_sid = if anchor_glyph.invocation_path.is_empty() {
-            ensure_page_owns_top_stream(doc, page_id, anchor_glyph.stream_id)
+            resolve_owned_top_stream(doc, page_id, anchor_glyph.stream_id, &mut owned_top_streams)
         } else {
             clone_form_invocation_chain_cow(
                 doc,
                 page_id,
                 &anchor_glyph.invocation_path,
                 &mut cow_cache,
+                &mut owned_top_streams,
             )?
         };
 
@@ -367,19 +429,46 @@ pub fn rewrite_page_streams(
         }
     }
 
-    for (target_sid, plan) in plans {
-        if !plan.orig_path.is_empty() && !plan.font_bindings.is_empty() {
-            attach_font_bindings_to_form_stream(doc, target_sid, &plan.font_bindings);
-        }
-        let stream_glyphs: Vec<&SourceGlyph> = interpreted
-            .glyphs
-            .iter()
-            .filter(|g| g.stream_id == plan.orig_stream_id && g.invocation_path == plan.orig_path)
-            .collect();
+    let emit_wrapped_payload =
+        |out: &mut Vec<Operation>, ctm: crate::geometry::Affine2D, ops: Vec<Operation>| {
+            out.push(Operation::new("q", vec![]));
+            if ctm != crate::geometry::Affine2D::IDENTITY {
+                if let Some(inv) = ctm.inverse() {
+                    out.push(Operation::new(
+                        "cm",
+                        vec![
+                            inv.a.into(),
+                            inv.b.into(),
+                            inv.c.into(),
+                            inv.d.into(),
+                            inv.e.into(),
+                            inv.f.into(),
+                        ],
+                    ));
+                }
+            }
+            out.extend(ops);
+            out.push(Operation::new("Q", vec![]));
+        };
 
-        let mut glyphs_by_op: HashMap<usize, Vec<&SourceGlyph>> = HashMap::new();
-        for g in &stream_glyphs {
-            glyphs_by_op.entry(g.operator_index).or_default().push(*g);
+    // Helper that rewrites a single stream while sharing `(inside_bt, deferred_until_et)` across
+    // split top-level `/Contents` streams so nested `BT` or premature `ET` never occur (fixes R2-B2)!
+    let rewrite_single_stream = |doc: &mut Document,
+                                 target_sid: ObjectId,
+                                 orig_sid: ObjectId,
+                                 orig_path: &[FormInvocation],
+                                 plan_opt: Option<&StreamEditPlan>,
+                                 inside_bt: &mut bool,
+                                 deferred_until_et: &mut Vec<(
+                                     crate::geometry::Affine2D,
+                                     Vec<Operation>,
+                                 )>,
+                                 force_flush_at_end: bool|
+     -> Result<()> {
+        if let Some(plan) = plan_opt {
+            if !orig_path.is_empty() && !plan.font_bindings.is_empty() {
+                attach_font_bindings_to_form_stream(doc, target_sid, &plan.font_bindings);
+            }
         }
 
         let stream_obj = doc
@@ -392,42 +481,41 @@ pub fn rewrite_page_streams(
         let decoded = Content::decode(&raw)
             .map_err(|e| PdfCoreError::Parse(format!("Decode stream failed: {e}")))?;
 
-        let mut new_ops: Vec<Operation> = Vec::with_capacity(decoded.operations.len() + 16);
-        let mut inside_bt = false;
-        let mut deferred_until_et: Vec<(crate::geometry::Affine2D, Vec<Operation>)> = Vec::new();
-
-        let emit_wrapped_payload =
-            |out: &mut Vec<Operation>, ctm: crate::geometry::Affine2D, ops: Vec<Operation>| {
-                out.push(Operation::new("q", vec![]));
-                if ctm != crate::geometry::Affine2D::IDENTITY {
-                    if let Some(inv) = ctm.inverse() {
-                        out.push(Operation::new(
-                            "cm",
-                            vec![
-                                (inv.a as f32).into(),
-                                (inv.b as f32).into(),
-                                (inv.c as f32).into(),
-                                (inv.d as f32).into(),
-                                (inv.e as f32).into(),
-                                (inv.f as f32).into(),
-                            ],
-                        ));
-                    }
+        // Fast-path untouched top-level streams when no deferred replacement is waiting for `ET`
+        if plan_opt.is_none() && deferred_until_et.is_empty() {
+            for op in &decoded.operations {
+                if op.operator == "BT" {
+                    *inside_bt = true;
+                } else if op.operator == "ET" {
+                    *inside_bt = false;
                 }
-                out.extend(ops);
-                out.push(Operation::new("Q", vec![]));
-            };
+            }
+            return Ok(());
+        }
 
+        let stream_glyphs: Vec<&SourceGlyph> = interpreted
+            .glyphs
+            .iter()
+            .filter(|g| g.stream_id == orig_sid && g.invocation_path == orig_path)
+            .collect();
+        let mut glyphs_by_op: HashMap<usize, Vec<&SourceGlyph>> = HashMap::new();
+        for g in &stream_glyphs {
+            glyphs_by_op.entry(g.operator_index).or_default().push(*g);
+        }
+
+        let mut new_ops: Vec<Operation> = Vec::with_capacity(decoded.operations.len() + 16);
         for (op_idx, op) in decoded.operations.into_iter().enumerate() {
             if op.operator == "BT" {
-                inside_bt = true;
+                *inside_bt = true;
             }
 
-            let has_suppressed_here = glyphs_by_op
-                .get(&op_idx)
-                .is_some_and(|gs| gs.iter().any(|g| plan.suppressed_uids.contains(&g.glyph_uid)));
+            let has_suppressed_here = plan_opt.is_some_and(|plan| {
+                glyphs_by_op
+                    .get(&op_idx)
+                    .is_some_and(|gs| gs.iter().any(|g| plan.suppressed_uids.contains(&g.glyph_uid)))
+            });
 
-            if has_suppressed_here {
+            if let (true, Some(plan)) = (has_suppressed_here, plan_opt) {
                 let op_glyphs = &glyphs_by_op[&op_idx];
                 match op.operator.as_str() {
                     "Tj" if op.operands.len() == 1 => {
@@ -480,13 +568,13 @@ pub fn rewrite_page_streams(
                 }
             } else {
                 if op.operator == "ET" {
-                    inside_bt = false;
+                    *inside_bt = false;
                 }
                 new_ops.push(op);
             }
 
-            if let Some(payloads) = plan.insertions_at_anchor.get(&op_idx) {
-                if inside_bt {
+            if let Some(payloads) = plan_opt.and_then(|p| p.insertions_at_anchor.get(&op_idx)) {
+                if *inside_bt {
                     deferred_until_et.extend(payloads.iter().cloned());
                 } else {
                     for (ctm, ops) in payloads {
@@ -495,23 +583,20 @@ pub fn rewrite_page_streams(
                 }
             }
 
-            if !inside_bt && !deferred_until_et.is_empty() {
+            if !*inside_bt && !deferred_until_et.is_empty() {
                 for (ctm, ops) in deferred_until_et.drain(..) {
                     emit_wrapped_payload(&mut new_ops, ctm, ops);
                 }
             }
         }
 
-        // Flush any remaining deferred or end-of-stream net-new insertions
-        if inside_bt && !deferred_until_et.is_empty() {
-            new_ops.push(Operation::new("ET", vec![]));
-        }
-        for (ctm, ops) in deferred_until_et {
-            emit_wrapped_payload(&mut new_ops, ctm, ops);
-        }
-        if let Some(end_payloads) = plan.insertions_at_anchor.get(&usize::MAX) {
-            for (ctm, ops) in end_payloads {
-                emit_wrapped_payload(&mut new_ops, *ctm, ops.clone());
+        if force_flush_at_end && !deferred_until_et.is_empty() {
+            if *inside_bt {
+                new_ops.push(Operation::new("ET", vec![]));
+                *inside_bt = false;
+            }
+            for (ctm, ops) in deferred_until_et.drain(..) {
+                emit_wrapped_payload(&mut new_ops, ctm, ops);
             }
         }
 
@@ -523,6 +608,80 @@ pub fn rewrite_page_streams(
         let mut updated = Stream::new(stream_obj.dict.clone(), encoded);
         updated.dict.remove(b"Filter");
         doc.objects.insert(target_sid, Object::Stream(updated));
+        Ok(())
+    };
+
+    // 1. Process top-level page `/Contents` streams in order with shared `(page_inside_bt, page_deferred)`
+    let any_top_plan = plans.values().any(|p| p.orig_path.is_empty());
+    if any_top_plan {
+        let mut page_inside_bt = false;
+        let mut page_deferred = Vec::new();
+        let total_top = orig_top_streams.len();
+        for (idx, &orig_sid) in orig_top_streams.iter().enumerate() {
+            let mut target_sid = owned_top_streams.get(&orig_sid).copied().unwrap_or(orig_sid);
+            let plan_opt = plans.get(&target_sid).filter(|p| p.orig_path.is_empty());
+            if plan_opt.is_none() && !page_deferred.is_empty() {
+                // Ensure ownership if a deferred replacement from Stream 1 flushes at `ET` in Stream 2!
+                target_sid =
+                    resolve_owned_top_stream(doc, page_id, orig_sid, &mut owned_top_streams);
+            }
+            let is_last = idx + 1 == total_top;
+            rewrite_single_stream(
+                doc,
+                target_sid,
+                orig_sid,
+                &[],
+                plan_opt,
+                &mut page_inside_bt,
+                &mut page_deferred,
+                is_last,
+            )?;
+        }
+    }
+
+    // 2. Process cloned Form XObject plans independently
+    let form_plan_keys: Vec<ObjectId> = plans
+        .iter()
+        .filter(|(_, p)| !p.orig_path.is_empty())
+        .map(|(&k, _)| k)
+        .collect();
+    for form_sid in form_plan_keys {
+        let plan = &plans[&form_sid];
+        let mut form_bt = false;
+        let mut form_deferred = Vec::new();
+        rewrite_single_stream(
+            doc,
+            form_sid,
+            plan.orig_stream_id,
+            &plan.orig_path,
+            Some(plan),
+            &mut form_bt,
+            &mut form_deferred,
+            true,
+        )?;
+    }
+
+    // 3. R2-M9: Append net-new page insertions AFTER isolating initial page graphics state!
+    if !net_new_page_insertions.is_empty() {
+        isolate_page_initial_graphics_state(doc, page_id);
+        let mut tail_ops = Vec::new();
+        for ops in net_new_page_insertions {
+            emit_wrapped_payload(&mut tail_ops, crate::geometry::Affine2D::IDENTITY, ops);
+        }
+        let encoded = Content {
+            operations: tail_ops,
+        }
+        .encode()
+        .map_err(|e| PdfCoreError::Parse(format!("Encode net-new stream failed: {e}")))?;
+        let new_sid = doc.add_object(Stream::new(Dictionary::new(), encoded));
+        let mut current_ids: Vec<Object> = get_page_content_stream_ids(doc, page_id)
+            .into_iter()
+            .map(Object::Reference)
+            .collect();
+        current_ids.push(Object::Reference(new_sid));
+        if let Ok(pdict) = doc.get_dictionary_mut(page_id) {
+            pdict.set("Contents", Object::Array(current_ids));
+        }
     }
 
     Ok(())
@@ -1127,6 +1286,344 @@ mod tests {
         assert!(
             !after_ms.contains("PartOne") && !after_ms.contains("PartTwo"),
             "M2 failure: multi-stream suppression left partial text behind: {after_ms}"
+        );
+    }
+
+    #[test]
+    fn test_r2_shared_top_stream_isolation_and_split_bt_et_replacement() {
+        // 1. R2-B1: Page 1 and Page 2 directly share top-level `/Contents` stream `S0` containing "ABC".
+        // Editing "ABC" on Page 1 MUST leave Page 2 byte-equivalent ("ABC") and visually unchanged!
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let f1 = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let res_id = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => f1 } });
+        let shared_ops = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                Operation::new("Td", vec![60.into(), 720.into()]),
+                Operation::new("Tj", vec![Object::string_literal("ABC")]),
+                Operation::new("ET", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let s0 = doc.add_object(Stream::new(dictionary! {}, shared_ops.clone()));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => s0,
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_id, "Contents" => s0,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![p1.into(), p2.into()], "Count" => 2 },
+            ),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+
+        let mut initial_bytes = Vec::new();
+        doc.save_to(&mut initial_bytes).unwrap();
+        let p2_pixels_before =
+            crate::rendering::PageRenderer::render_full_page_pdf_bytes(&initial_bytes, 1, 72.0)
+                .unwrap()
+                .pixels;
+
+        let uids_p1: Vec<u64> = interpret_page(&doc, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.glyph_uid)
+            .collect();
+        assert_eq!(uids_p1.len(), 3);
+
+        rewrite_page_streams(
+            &mut doc,
+            0,
+            &[StreamReplacement {
+                suppressed_glyph_uids: uids_p1,
+                replacement_ops_user_space: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 14.into()]),
+                    Operation::new("Td", vec![60.into(), 720.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("REPLACED_P1")]),
+                    Operation::new("ET", vec![]),
+                ],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let txt_p1: String = interpret_page(&doc, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.unicode)
+            .collect();
+        let txt_p2: String = interpret_page(&doc, 1)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.unicode)
+            .collect();
+        assert_eq!(txt_p1, "REPLACED_P1", "R2-B1 failure on Page 1: {txt_p1}");
+        assert_eq!(
+            txt_p2, "ABC",
+            "R2-B1 failure: editing Page 1 corrupted sibling Page 2 sharing /Contents! Got: {txt_p2}"
+        );
+        let p2_sids = crate::content::xobjects::get_page_content_stream_ids(&doc, p2);
+        assert_eq!(p2_sids, vec![s0]);
+        let p2_decoded_after = doc
+            .get_object(p2_sids[0])
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .decompressed_content()
+            .unwrap_or_else(|_| doc.get_object(p2_sids[0]).unwrap().as_stream().unwrap().content.clone());
+        assert_eq!(
+            p2_decoded_after, shared_ops,
+            "R2-B1 failure: Page 2 decoded /Contents stream is not byte-equivalent!"
+        );
+        let mut rewritten_bytes = Vec::new();
+        doc.save_to(&mut rewritten_bytes).unwrap();
+        let p2_pixels_after =
+            crate::rendering::PageRenderer::render_full_page_pdf_bytes(&rewritten_bytes, 1, 72.0)
+                .unwrap()
+                .pixels;
+        assert_eq!(
+            p2_pixels_before, p2_pixels_after,
+            "R2-B1 failure: Page 2 rendered pixels changed after editing Page 1!"
+        );
+
+        // 2. R2-B2: Split `BT..ET` across `/Contents [s1, s2]` WITH non-empty replacement AND surviving `Td` line!
+        let mut doc2 = Document::with_version("1.7");
+        let pages2 = doc2.new_object_id();
+        let f2 = doc2.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let res2 = doc2.add_object(dictionary! { "Font" => dictionary! { "F1" => f2 } });
+        let s1 = doc2.add_object(Stream::new(
+            dictionary! {},
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![60.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("PartOne ")]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let s2 = doc2.add_object(Stream::new(
+            dictionary! {},
+            Content {
+                operations: vec![
+                    Operation::new("Tj", vec![Object::string_literal("PartTwo")]),
+                    Operation::new("Td", vec![0.into(), (-20).into()]),
+                    Operation::new("Tj", vec![Object::string_literal("KeepLine2")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let p_split = doc2.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages2,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res2,
+            "Contents" => vec![s1.into(), s2.into()],
+        });
+        doc2.objects.insert(
+            pages2,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![p_split.into()], "Count" => 1 },
+            ),
+        );
+        let cat2 = doc2.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages2 });
+        doc2.trailer.set("Root", cat2);
+
+        let before2 = interpret_page(&doc2, 0).unwrap();
+        let keep_before = before2
+            .glyphs
+            .iter()
+            .find(|g| g.unicode == "K")
+            .unwrap()
+            .page_quad
+            .points[0];
+        let part_uids: Vec<u64> = before2
+            .glyphs
+            .iter()
+            .filter(|g| g.page_quad.points[0].y < 148.0)
+            .map(|g| g.glyph_uid)
+            .collect();
+
+        rewrite_page_streams(
+            &mut doc2,
+            0,
+            &[StreamReplacement {
+                suppressed_glyph_uids: part_uids,
+                replacement_ops_user_space: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                    Operation::new("Td", vec![60.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("UnifiedLine1")]),
+                    Operation::new("ET", vec![]),
+                ],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        // Check balanced BT..ET across concatenated top-level streams!
+        let mut bt_depth = 0i32;
+        for sid in crate::content::xobjects::get_page_content_stream_ids(&doc2, p_split) {
+            let st = doc2.get_object(sid).unwrap().as_stream().unwrap();
+            let raw = st.decompressed_content().unwrap_or_else(|_| st.content.clone());
+            let c = Content::decode(&raw).unwrap();
+            for op in c.operations {
+                if op.operator == "BT" {
+                    bt_depth += 1;
+                    assert_eq!(
+                        bt_depth, 1,
+                        "R2-B2 failure: nested BT emitted inside open split-stream BT..ET!"
+                    );
+                } else if op.operator == "ET" {
+                    bt_depth -= 1;
+                    assert_eq!(
+                        bt_depth, 0,
+                        "R2-B2 failure: unbalanced ET emitted across split streams!"
+                    );
+                }
+            }
+        }
+        assert_eq!(bt_depth, 0);
+
+        let after2 = interpret_page(&doc2, 0).unwrap();
+        let keep_after = after2
+            .glyphs
+            .iter()
+            .find(|g| g.unicode == "K")
+            .unwrap()
+            .page_quad
+            .points[0];
+        assert!(
+            (keep_before.x - keep_after.x).abs() <= 0.05
+                && (keep_before.y - keep_after.y).abs() <= 0.05,
+            "R2-B2 failure: surviving KeepLine2 drifted!"
+        );
+
+        // 3. R2-M3: Times-Italic per-glyph AFM width authority (<= 0.05 pt tolerance) & unverified Type0 CMap guard!
+        // In official Adobe Times-Italic.afm, 'W' = 889, 'z' = 389, 'A' = 611 (unlike Times-Roman where 'W'=944, 'z'=444, 'A'=722!).
+        let mut doc_ti = Document::with_version("1.7");
+        let pages_ti = doc_ti.new_object_id();
+        let f_ti = doc_ti.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1",
+            "BaseFont" => "Times-Italic", "Encoding" => "WinAnsiEncoding",
+        });
+        let f_unver = doc_ti.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0",
+            "BaseFont" => "CustomVarLenFont", "Encoding" => "GBK-EUC-H",
+        });
+        let res_ti = doc_ti.add_object(dictionary! {
+            "Font" => dictionary! { "FTI" => f_ti, "FUNV" => f_unver }
+        });
+        let s_ti = doc_ti.add_object(Stream::new(
+            dictionary! {},
+            Content {
+                operations: vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["FTI".into(), 20.into()]),
+                    Operation::new("Td", vec![50.into(), 700.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("WzAKeep")]),
+                    Operation::new("ET", vec![]),
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["FUNV".into(), 12.into()]),
+                    Operation::new("Td", vec![50.into(), 650.into()]),
+                    Operation::new("Tj", vec![Object::string_literal("AB")]),
+                    Operation::new("ET", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let p_ti = doc_ti.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_ti,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res_ti, "Contents" => s_ti,
+        });
+        doc_ti.objects.insert(
+            pages_ti,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![p_ti.into()], "Count" => 1 },
+            ),
+        );
+        let cat_ti = doc_ti.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_ti });
+        doc_ti.trailer.set("Root", cat_ti);
+
+        let ip_ti_before = interpret_page(&doc_ti, 0).unwrap();
+        let blocks_ti = reconstruct_paragraphs(&ip_ti_before, LayoutGranularity::Paragraph, 1);
+        let unver_blk = blocks_ti
+            .iter()
+            .find(|b| b.geometry.page_bounds().y0 > 170.0)
+            .unwrap();
+        assert_eq!(
+            unver_blk.capability,
+            EditCapability::ManualRegionOnly,
+            "R2-M3 failure: Type0 font with unverified GBK-EUC-H CMap was treated as FullReflow!"
+        );
+
+        let expected_k_x = 50.0 + ((889.0 + 389.0 + 611.0) / 1000.0) * 20.0; // exact 87.78 pt (vs 92.20 pt in Times-Roman)!
+        let k_before = ip_ti_before
+            .glyphs
+            .iter()
+            .find(|g| g.unicode == "K")
+            .unwrap()
+            .page_quad
+            .points[0]
+            .x;
+        assert!(
+            (k_before - expected_k_x).abs() <= 0.05,
+            "R2-M3 failure: Times-Italic 'WzA' advance was {k_before}, expected {expected_k_x}!"
+        );
+        let wza_uids: Vec<u64> = ip_ti_before
+            .glyphs
+            .iter()
+            .filter(|g| matches!(g.unicode.as_str(), "W" | "z" | "A"))
+            .map(|g| g.glyph_uid)
+            .collect();
+        rewrite_page_streams(
+            &mut doc_ti,
+            0,
+            &[StreamReplacement {
+                suppressed_glyph_uids: wza_uids,
+                replacement_ops_user_space: vec![],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let k_after = interpret_page(&doc_ti, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .find(|g| g.unicode == "K")
+            .unwrap()
+            .page_quad
+            .points[0]
+            .x;
+        assert!(
+            (k_after - expected_k_x).abs() <= 0.05,
+            "R2-M3 failure: surviving 'Keep' drifted to {k_after} (expected {expected_k_x} within 0.05 pt)!"
         );
     }
 }

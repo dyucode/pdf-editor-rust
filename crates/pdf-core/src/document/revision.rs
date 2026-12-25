@@ -75,6 +75,8 @@ pub enum SourceAnchor {
         glyph_ids: Vec<u64>,
         original_bounds: RectPt,
         source_font_postscript: String,
+        /// Exact local-space `(unicode_cluster, local_rect_pt)` source glyph quads for `OriginalPreserved` caret hit-testing (R2-M10).
+        original_char_quads: Vec<(String, RectPt)>,
     },
     /// Derived from an OCR or user marquee region over a scanned/hybrid page.
     ScanRegion {

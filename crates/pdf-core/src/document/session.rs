@@ -225,6 +225,25 @@ impl DocumentSession {
         self.commit_block_edit(id, BlockContent::Deleted, geom, None)
     }
 
+    /// Registers a newly recognized manual OCR `ScanRegion` block in an unedited (`dirty = false`) state
+    /// without pushing a revision or erasing background pixels until the user actually edits or deletes it (fixes R2-B5).
+    pub fn register_unedited_scan_region_block(&mut self, mut block: EditableBlock) -> BlockId {
+        let id = BlockId(self.next_block_num);
+        self.next_block_num += 1;
+        let z = self.next_z_order;
+        self.next_z_order += 1;
+        block.id = id;
+        block.z_order = z;
+        block.dirty = false;
+        block.version = 0;
+        block.original_content = block.current.clone();
+        block.original_geometry = block.geometry;
+        for snap in self.history.snapshots_mut() {
+            snap.blocks.insert(id, block.clone());
+        }
+        id
+    }
+
     /// Commits a manual marquee `ScanRegion` block (either OCR text replacement or erase-only `Deleted`)
     /// while preserving `SourceAnchor::ScanRegion { original_bounds, hidden_ocr_glyph_ids, .. }` so Telea
     /// background repair erases the underlying scanned pixels (fixes B3).
@@ -334,6 +353,7 @@ mod tests {
                 glyph_ids: vec![id * 10, id * 10 + 1],
                 original_bounds: rect,
                 source_font_postscript: "SimSun".to_string(),
+                original_char_quads: Vec::new(),
             },
             original_content: content.clone(),
             original_geometry: geom,

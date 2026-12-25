@@ -290,9 +290,22 @@ fn should_merge_lines(
     true
 }
 
-fn build_rich_spans(lines: &[AssembledLine], block_bounds: RectPt) -> Vec<RichSpan> {
+fn build_rich_spans_and_quads(
+    lines: &[AssembledLine],
+    block_bounds: RectPt,
+) -> (Vec<RichSpan>, Vec<(String, RectPt)>) {
     let mut spans: Vec<RichSpan> = Vec::new();
+    let mut char_quads: Vec<(String, RectPt)> = Vec::new();
     let box_w = block_bounds.width();
+
+    let to_local = |r: RectPt| -> RectPt {
+        RectPt::new(
+            (r.x0 - block_bounds.x0).max(0.0),
+            (r.y0 - block_bounds.y0).max(0.0),
+            (r.x1 - block_bounds.x0).max(0.0),
+            (r.y1 - block_bounds.y0).max(0.0),
+        )
+    };
 
     let push_piece = |spans: &mut Vec<RichSpan>,
                       txt: &str,
@@ -328,9 +341,11 @@ fn build_rich_spans(lines: &[AssembledLine], block_bounds: RectPt) -> Vec<RichSp
     for (line_idx, ln) in lines.iter().enumerate() {
         for (g_idx, g) in ln.glyphs.iter().enumerate() {
             let fam = strip_subset_tag(&g.font_postscript);
+            let g_rect = g.page_quad.bounding_rect();
             if g_idx > 0 {
                 let prev = &ln.glyphs[g_idx - 1];
-                let gap = g.page_quad.bounding_rect().x0 - prev.page_quad.bounding_rect().x1;
+                let prev_rect = prev.page_quad.bounding_rect();
+                let gap = g_rect.x0 - prev_rect.x1;
                 let last_cjk = spans
                     .last()
                     .and_then(|s| s.text.chars().last())
@@ -343,18 +358,32 @@ fn build_rich_spans(lines: &[AssembledLine], block_bounds: RectPt) -> Vec<RichSp
                     && !curr_cjk
                 {
                     push_piece(&mut spans, " ", &fam, g.font_size_pt, g.color, g.bold, g.italic);
+                    char_quads.push((
+                        " ".to_string(),
+                        to_local(RectPt::new(prev_rect.x1, g_rect.y0, g_rect.x0, g_rect.y1)),
+                    ));
                 }
             }
-            push_piece(&mut spans, &g.unicode, &fam, g.font_size_pt, g.color, g.bold, g.italic);
+            if !g.unicode.is_empty() {
+                push_piece(&mut spans, &g.unicode, &fam, g.font_size_pt, g.color, g.bold, g.italic);
+                char_quads.push((g.unicode.clone(), to_local(g_rect)));
+            }
         }
 
         if line_idx + 1 < lines.len() {
             let next_ln = &lines[line_idx + 1];
-            let hard_break =
-                box_w > ln.font_size_pt * 8.0 && (block_bounds.x1 - ln.bounds.x1) > ln.font_size_pt * 2.5;
+            let hard_break = box_w > ln.font_size_pt * 8.0
+                && (block_bounds.x1 - ln.bounds.x1) > ln.font_size_pt * 2.5;
+            let eol_local = to_local(RectPt::new(
+                ln.bounds.x1,
+                ln.bounds.y0,
+                ln.bounds.x1 + 2.0,
+                ln.bounds.y1,
+            ));
             if hard_break {
                 if let Some(last) = spans.last_mut() {
                     last.text.push('\n');
+                    char_quads.push(("\n".to_string(), eol_local));
                 }
             } else {
                 let prev_cjk = spans
@@ -370,6 +399,7 @@ fn build_rich_spans(lines: &[AssembledLine], block_bounds: RectPt) -> Vec<RichSp
                     if let Some(last) = spans.last_mut() {
                         if !last.text.ends_with(' ') {
                             last.text.push(' ');
+                            char_quads.push((" ".to_string(), eol_local));
                         }
                     }
                 }
@@ -377,7 +407,7 @@ fn build_rich_spans(lines: &[AssembledLine], block_bounds: RectPt) -> Vec<RichSp
         }
     }
 
-    spans
+    (spans, char_quads)
 }
 
 fn overlaps_raster_image(bounds: &RectPt, images: &[RasterImagePlacement]) -> bool {
@@ -422,7 +452,7 @@ pub fn reconstruct_paragraphs(
         for l in &grp[1..] {
             bounds = bounds.union(&l.bounds);
         }
-        let spans = build_rich_spans(&grp, bounds);
+        let (spans, original_char_quads) = build_rich_spans_and_quads(&grp, bounds);
         if spans.is_empty() {
             continue;
         }
@@ -458,6 +488,7 @@ pub fn reconstruct_paragraphs(
                     glyph_ids: all_glyph_ids,
                     original_bounds: bounds,
                     source_font_postscript: grp[0].font_postscript.clone(),
+                    original_char_quads,
                 },
             )
         } else if is_hidden_ocr && over_img {
@@ -480,6 +511,7 @@ pub fn reconstruct_paragraphs(
                     glyph_ids: all_glyph_ids,
                     original_bounds: bounds,
                     source_font_postscript: grp[0].font_postscript.clone(),
+                    original_char_quads,
                 },
             )
         } else {
@@ -491,6 +523,7 @@ pub fn reconstruct_paragraphs(
                     glyph_ids: all_glyph_ids,
                     original_bounds: bounds,
                     source_font_postscript: grp[0].font_postscript.clone(),
+                    original_char_quads,
                 },
             )
         };

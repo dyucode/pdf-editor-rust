@@ -10,7 +10,9 @@ use crate::floating_toolbar::{
     compute_adaptive_handles, render_floating_toolbar, render_overflow_action_bar,
     FloatingToolbarAnchor, ResizeHandleKind, ToolbarRenderProps,
 };
-use crate::paragraph_editor::{EditorSessionPhase, ParagraphEditingSession};
+use crate::paragraph_editor::{
+    EditorSessionPhase, ParagraphEditingSession, PendingImeTransition,
+};
 use crate::theme::ThemeTokens;
 use crate::viewport::ViewportState;
 
@@ -252,21 +254,32 @@ pub fn render_document_canvas(
                     } else if c.state.hovered_block.is_none()
                         && RectPt::new(0.0, 0.0, pw_pt, ph_pt).contains(pt)
                     {
-                        // M7: Provisional blank-page paragraph insertion (commits to DocumentSession only when non-empty!)
-                        if c.editor.is_active() {
-                            if c.editor.commit_to_document(c.session).is_some() {
-                                events.push(CanvasEvent::RevisionChanged);
-                            }
-                        }
                         let new_rect = RectPt::new(
                             pt.x.clamp(24.0, (pw_pt - 160.0).max(24.0)),
                             (pt.y - 8.0).clamp(16.0, (ph_pt - 36.0).max(16.0)),
                             (pt.x + 220.0).min(pw_pt - 24.0),
                             (pt.y + 26.0).min(ph_pt - 16.0),
                         );
-                        c.editor
-                            .begin_provisional_insert(c.page_index, new_rect, c.catalog);
-                        c.state.toolbar_anchor = None;
+                        // R2-M5: If currently composing IME, queue ProvisionalInsert continuation instead of wiping draft!
+                        if c.editor.is_active() && c.editor.ime.is_composing() {
+                            c.editor.pending_ime_transition =
+                                Some(PendingImeTransition::ProvisionalInsert {
+                                    page_index: c.page_index,
+                                    rect: new_rect,
+                                });
+                            events.push(CanvasEvent::StatusNotice(
+                                "确认当前输入法候选词后将自动插入新文本框".into(),
+                            ));
+                        } else {
+                            if c.editor.is_active() {
+                                if c.editor.commit_to_document(c.session).is_some() {
+                                    events.push(CanvasEvent::RevisionChanged);
+                                }
+                            }
+                            c.editor
+                                .begin_provisional_insert(c.page_index, new_rect, c.catalog);
+                            c.state.toolbar_anchor = None;
+                        }
                     }
                 }
             } else if resp.clicked_by(egui::PointerButton::Primary)
@@ -295,8 +308,13 @@ pub fn render_document_canvas(
                                     && c.editor.active_block != Some(target_id)
                                 {
                                     if c.editor.ime.is_composing() {
+                                        c.editor.pending_ime_transition =
+                                            Some(PendingImeTransition::SwitchToBlock {
+                                                block_id: target_id,
+                                                caret_pt: pt,
+                                            });
                                         events.push(CanvasEvent::StatusNotice(
-                                            "请先确认当前输入法候选词后再切换段落".into(),
+                                            "确认当前输入法候选词后将自动切换至目标段落".into(),
                                         ));
                                     } else {
                                         let changed =
@@ -307,12 +325,12 @@ pub fn render_document_canvas(
                                         c.editor.begin_editing(c.session, target_id, c.catalog);
                                         if !changed && c.clean_tex_for(target_id).is_some() {
                                             c.editor.notify_clean_surface_ready(target_id);
-                                        } else {
-                                            events.push(CanvasEvent::RequestCleanSurface {
-                                                block_id: target_id,
-                                                is_hover_prewarm: false,
-                                            });
                                         }
+                                        // R2-M4: Always emit active-surface promotion request (including cache hits)!
+                                        events.push(CanvasEvent::RequestCleanSurface {
+                                            block_id: target_id,
+                                            is_hover_prewarm: false,
+                                        });
                                         c.state.toolbar_anchor = None;
                                         c.editor.place_caret_from_page_point(pt, false);
                                         c.state.text_drag_selecting =
@@ -322,12 +340,12 @@ pub fn render_document_canvas(
                                     c.editor.begin_editing(c.session, target_id, c.catalog);
                                     if c.clean_tex_for(target_id).is_some() {
                                         c.editor.notify_clean_surface_ready(target_id);
-                                    } else {
-                                        events.push(CanvasEvent::RequestCleanSurface {
-                                            block_id: target_id,
-                                            is_hover_prewarm: false,
-                                        });
                                     }
+                                    // R2-M4: Always emit active-surface promotion request (including cache hits)!
+                                    events.push(CanvasEvent::RequestCleanSurface {
+                                        block_id: target_id,
+                                        is_hover_prewarm: false,
+                                    });
                                     c.state.toolbar_anchor = None;
                                     c.editor.place_caret_from_page_point(pt, false);
                                     c.state.text_drag_selecting =
@@ -348,11 +366,13 @@ pub fn render_document_canvas(
                             _ => {}
                         }
                     } else if c.editor.is_active() {
+                        // R2-M5: Never cancel IME preedit on click-away! Queue CommitDraft continuation until OS IME commits.
                         if c.editor.ime.is_composing() {
-                            // Interrupt IME preedit only without discarding draft!
-                            c.editor.ime.clear();
-                            c.editor.ime.interrupt_next_frame = true;
-                            c.editor.phase = EditorSessionPhase::Editing;
+                            c.editor.pending_ime_transition =
+                                Some(PendingImeTransition::CommitDraft);
+                            events.push(CanvasEvent::StatusNotice(
+                                "确认当前输入法候选词后将自动完成段落修改".into(),
+                            ));
                         } else {
                             if c.editor.click_empty_canvas(c.session).is_some() {
                                 events.push(CanvasEvent::RevisionChanged);
@@ -495,11 +515,19 @@ pub fn render_document_canvas(
             if resp.drag_stopped() {
                 c.state.marquee_start_page = None;
                 c.state.marquee_current_page = None;
-                if r_pt.width() >= 8.0 && r_pt.height() >= 6.0 {
-                    events.push(CanvasEvent::RequestRegionRepair {
-                        page_rect: r_pt,
-                        erase_only: c.state.region_erase_only_mode,
-                    });
+                // R2-M7: Intersect marquee strictly with effective page bounds; reject off-page selections!
+                let page_domain = RectPt::new(0.0, 0.0, pw_pt.max(1.0), ph_pt.max(1.0));
+                if let Some(clipped) = r_pt.intersection(&page_domain) {
+                    if clipped.width() >= 8.0 && clipped.height() >= 6.0 {
+                        events.push(CanvasEvent::RequestRegionRepair {
+                            page_rect: clipped,
+                            erase_only: c.state.region_erase_only_mode,
+                        });
+                    }
+                } else {
+                    events.push(CanvasEvent::StatusNotice(
+                        "框选区域位于页面外部，请在白色页面区域内框选".into(),
+                    ));
                 }
             }
         }
@@ -548,6 +576,36 @@ pub fn render_document_canvas(
             match ev {
                 egui::Event::Ime(ime_ev) => {
                     c.editor.handle_ime_event(ime_ev, c.catalog);
+                    // R2-M5: Execute any deferred transition once OS IME finishes committing!
+                    if let Some(cont) = c.editor.take_ready_ime_transition() {
+                        match cont {
+                            PendingImeTransition::CommitDraft => {
+                                if c.editor.commit_to_document(c.session).is_some() {
+                                    events.push(CanvasEvent::RevisionChanged);
+                                }
+                                c.state.toolbar_anchor = None;
+                            }
+                            PendingImeTransition::SwitchToBlock { block_id, caret_pt } => {
+                                if c.editor.commit_to_document(c.session).is_some() {
+                                    events.push(CanvasEvent::RevisionChanged);
+                                }
+                                c.editor.begin_editing(c.session, block_id, c.catalog);
+                                events.push(CanvasEvent::RequestCleanSurface {
+                                    block_id,
+                                    is_hover_prewarm: false,
+                                });
+                                c.editor.place_caret_from_page_point(caret_pt, false);
+                                c.state.toolbar_anchor = None;
+                            }
+                            PendingImeTransition::ProvisionalInsert { page_index, rect } => {
+                                if c.editor.commit_to_document(c.session).is_some() {
+                                    events.push(CanvasEvent::RevisionChanged);
+                                }
+                                c.editor.begin_provisional_insert(page_index, rect, c.catalog);
+                                c.state.toolbar_anchor = None;
+                            }
+                        }
+                    }
                 }
                 egui::Event::Text(txt) => {
                     c.editor.handle_text_insert(txt, now_sec, c.catalog);

@@ -31,6 +31,19 @@ pub enum EditorSessionPhase {
     ToolbarInteraction,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum PendingImeTransition {
+    CommitDraft,
+    SwitchToBlock {
+        block_id: BlockId,
+        caret_pt: PagePoint,
+    },
+    ProvisionalInsert {
+        page_index: u32,
+        rect: RectPt,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct DraftUndoSnapshot {
     spans: Vec<RichSpan>,
@@ -64,6 +77,8 @@ pub struct ParagraphEditingSession {
     pub draft_scan_params: ScanRepairParams,
     pub ocr_confidence: Option<f32>,
     pub font_match: Option<FontMatchResult>,
+    pub pending_ime_transition: Option<PendingImeTransition>,
+    source_original_quads: Option<Vec<(String, RectPt)>>,
     layout_generation: u64,
     cached_plain_text: String,
     cached_layout: Option<ParagraphLayout>,
@@ -95,6 +110,8 @@ impl Default for ParagraphEditingSession {
             draft_scan_params: ScanRepairParams::default(),
             ocr_confidence: None,
             font_match: None,
+            pending_ime_transition: None,
+            source_original_quads: None,
             layout_generation: 0,
             cached_plain_text: String::new(),
             cached_layout: None,
@@ -145,6 +162,8 @@ impl ParagraphEditingSession {
         self.draft_scan_params = ScanRepairParams::default();
         self.ocr_confidence = None;
         self.font_match = Some(matched);
+        self.pending_ime_transition = None;
+        self.source_original_quads = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_typing_burst_sec = None;
@@ -191,15 +210,26 @@ impl ParagraphEditingSession {
             SourceAnchor::ScanRegion { ocr_confidence, .. } => Some(*ocr_confidence),
             _ => None,
         };
-        let source_ps = match &blk.source {
+        let (source_ps, orig_quads) = match &blk.source {
             SourceAnchor::NativeGlyphs {
                 source_font_postscript,
+                original_char_quads,
                 ..
-            } => source_font_postscript.as_str(),
-            _ => spans
-                .first()
-                .map(|s| s.font_family.as_str())
-                .unwrap_or("SimSun"),
+            } => (
+                source_font_postscript.as_str(),
+                if !blk.dirty && !original_char_quads.is_empty() {
+                    Some(original_char_quads.clone())
+                } else {
+                    None
+                },
+            ),
+            _ => (
+                spans
+                    .first()
+                    .map(|s| s.font_family.as_str())
+                    .unwrap_or("SimSun"),
+                None,
+            ),
         };
 
         let sample_txt: String = spans.iter().map(|s| s.text.as_str()).collect();
@@ -240,6 +270,8 @@ impl ParagraphEditingSession {
         self.draft_scan_params = blk.scan_params;
         self.ocr_confidence = ocr_conf;
         self.font_match = Some(matched);
+        self.pending_ime_transition = None;
+        self.source_original_quads = orig_quads;
 
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -258,7 +290,19 @@ impl ParagraphEditingSession {
     }
 
     pub fn should_paint_replacement_glyphs(&self) -> bool {
-        self.is_active() && self.clean_surface_ready
+        // R2-M10: While in `OriginalPreserved` mode (zero mutations yet) on a block backed by real
+        // PDF source glyph quads, keep original crisp Layer 1 pixels visible without reflow jump!
+        let uses_live_reflow_layer =
+            self.layout_mode == ParagraphLayoutMode::EditedReflow || self.source_original_quads.is_none();
+        self.is_active() && self.clean_surface_ready && uses_live_reflow_layer
+    }
+
+    pub fn take_ready_ime_transition(&mut self) -> Option<PendingImeTransition> {
+        if !self.ime.is_composing() {
+            self.pending_ime_transition.take()
+        } else {
+            None
+        }
     }
 
     pub fn draft_plain_text(&self) -> &str {
@@ -336,6 +380,20 @@ impl ParagraphEditingSession {
 
     fn rebuild_layout(&mut self, catalog: &mut FontCatalog) {
         self.cached_plain_text = self.draft_spans.iter().map(|s| s.text.as_str()).collect();
+        if self.layout_mode == ParagraphLayoutMode::OriginalPreserved {
+            if let Some(quads) = &self.source_original_quads {
+                if let Some(orig_layout) = ParagraphLayout::from_original_char_quads(
+                    self.draft_geometry.local_bounds,
+                    quads,
+                ) {
+                    if orig_layout.plain_text == self.cached_plain_text {
+                        self.layout_generation = self.layout_generation.wrapping_add(1);
+                        self.cached_layout = Some(orig_layout);
+                        return;
+                    }
+                }
+            }
+        }
         let mut layout = resolve_paragraph_layout(
             catalog,
             &self.draft_spans,
@@ -782,6 +840,7 @@ impl ParagraphEditingSession {
             KeyFilterDecision::CancelImePreeditOnly => {
                 self.ime.clear();
                 self.ime.interrupt_next_frame = true;
+                self.pending_ime_transition = None;
                 self.phase = EditorSessionPhase::Editing;
                 return None;
             }
@@ -791,9 +850,9 @@ impl ParagraphEditingSession {
         let cmd = modifiers.command || modifiers.ctrl;
 
         if cmd && key == egui::Key::Enter {
-            // M8: Never commit raw Pinyin preedit on Ctrl+Enter! Request OS IME resolution first.
+            // R2-M5: Record pending commit continuation until OS IME resolves composition!
             if self.ime.is_composing() {
-                self.ime.interrupt_next_frame = true;
+                self.pending_ime_transition = Some(PendingImeTransition::CommitDraft);
                 return None;
             }
             return self.commit_to_document(doc);
@@ -1027,6 +1086,8 @@ impl ParagraphEditingSession {
         self.clean_surface_ready = false;
         self.actively_typing = false;
         self.ime.clear();
+        self.pending_ime_transition = None;
+        self.source_original_quads = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.preview_tex = None;
@@ -1036,9 +1097,9 @@ impl ParagraphEditingSession {
         if !self.is_active() {
             return None;
         }
-        // M8: Defer paragraph commit while OS IME composition is still unresolved!
+        // R2-M5: Record pending commit continuation without clearing or interrupting active IME composition!
         if self.ime.is_composing() {
-            self.ime.interrupt_next_frame = true;
+            self.pending_ime_transition = Some(PendingImeTransition::CommitDraft);
             return None;
         }
 
@@ -1311,6 +1372,7 @@ mod tests {
                 glyph_ids: vec![1, 2, 3],
                 original_bounds: rect,
                 source_font_postscript: "SimSun".to_string(),
+                original_char_quads: Vec::new(),
             },
             original_content: content.clone(),
             original_geometry: geom,

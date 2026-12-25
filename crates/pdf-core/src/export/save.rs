@@ -43,6 +43,7 @@ pub struct SaveOutcome {
 #[derive(Debug, Clone)]
 enum StoredSaveError {
     ExternalModification,
+    SupersededSave,
     Other(String),
 }
 
@@ -50,6 +51,7 @@ impl StoredSaveError {
     fn into_core_error(self) -> PdfCoreError {
         match self {
             Self::ExternalModification => PdfCoreError::ExternalModification,
+            Self::SupersededSave => PdfCoreError::SupersededSave,
             Self::Other(msg) => PdfCoreError::Parse(msg),
         }
     }
@@ -65,6 +67,7 @@ struct PendingSave {
 struct SlotState {
     writing: bool,
     latest_completed_seq: u64,
+    last_written_doc_id: Option<DocumentId>,
     last_consumed_baseline: Option<FileFingerprint>,
     last_written_fingerprint: Option<FileFingerprint>,
     latest_outcome: Option<std::result::Result<SaveOutcome, StoredSaveError>>,
@@ -221,36 +224,38 @@ impl SaveCoordinator {
             map.entry(key).or_default().clone()
         };
 
+        let req_doc_id = session_snapshot.doc_id;
         let mut guard = slot.state.lock().unwrap();
 
-        // Advance caller's baseline if an earlier save from this coordinator ALREADY consumed that exact baseline!
-        if let (Some(req_base), Some(prev_base), Some(prev_written)) = (
-            expected_baseline,
-            guard.last_consumed_baseline,
-            guard.last_written_fingerprint,
-        ) {
-            if req_base == prev_base {
-                expected_baseline = Some(prev_written);
-            }
-        }
-
-        // B1: Only short-circuit if an out-of-order thread arrives AFTER a strictly newer `request_seq`
-        // for the SAME `DocumentId` has already completed! Saving after Undo allocates a LARGER `request_seq`,
-        // so it NEVER short-circuits!
-        if !guard.writing && guard.latest_completed_seq > request_seq {
-            if let Some(Ok(prev_ok)) = &guard.latest_outcome {
-                if prev_ok.doc_id == session_snapshot.doc_id {
-                    return Ok(prev_ok.clone());
+        // R2-B4: Advance caller's baseline ONLY when the coordinator's previous write belonged to the SAME DocumentId!
+        if guard.last_written_doc_id == Some(req_doc_id) {
+            if let (Some(req_base), Some(prev_base), Some(prev_written)) = (
+                expected_baseline,
+                guard.last_consumed_baseline,
+                guard.last_written_fingerprint,
+            ) {
+                if req_base == prev_base {
+                    expected_baseline = Some(prev_written);
                 }
             }
         }
 
+        // R2-B4: Reject stale sequences per canonical destination independently of DocumentId!
+        if !guard.writing && guard.latest_completed_seq > request_seq {
+            return match &guard.latest_outcome {
+                Some(Ok(prev_ok)) if prev_ok.doc_id == req_doc_id => Ok(prev_ok.clone()),
+                _ => Err(PdfCoreError::SupersededSave),
+            };
+        }
+
         if guard.writing {
-            let replace_pending = guard
-                .pending
-                .as_ref()
-                .map(|p| request_seq >= p.request_seq)
-                .unwrap_or(true);
+            let is_stale_vs_completed = request_seq < guard.latest_completed_seq;
+            let replace_pending = !is_stale_vs_completed
+                && guard
+                    .pending
+                    .as_ref()
+                    .map(|p| request_seq >= p.request_seq)
+                    .unwrap_or(true);
             if replace_pending {
                 guard.pending = Some(PendingSave {
                     request_seq,
@@ -262,9 +267,12 @@ impl SaveCoordinator {
                 guard = slot.cv.wait(guard).unwrap();
             }
             return match &guard.latest_outcome {
-                Some(Ok(ok)) => Ok(ok.clone()),
+                Some(Ok(ok)) if ok.doc_id == req_doc_id && ok.request_seq >= request_seq => {
+                    Ok(ok.clone())
+                }
+                Some(Ok(_)) => Err(PdfCoreError::SupersededSave),
                 Some(Err(err)) => Err(err.clone().into_core_error()),
-                None => Err(PdfCoreError::Parse("Save coordinator empty outcome".into())),
+                None => Err(PdfCoreError::SupersededSave),
             };
         }
 
@@ -277,8 +285,33 @@ impl SaveCoordinator {
         };
         drop(guard);
 
+        // R2-M7: Unwind-safe RAII guard ensures `writing` and `inflight_count` release even on panic!
+        struct WriteCleanupGuard<'a> {
+            slot: &'a DestinationSlot,
+            inflight: &'a AtomicUsize,
+            armed: bool,
+        }
+        impl Drop for WriteCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.inflight.fetch_sub(1, Ordering::SeqCst);
+                    if let Ok(mut g) = self.slot.state.lock() {
+                        g.writing = false;
+                        g.pending = None;
+                    }
+                    self.slot.cv.notify_all();
+                }
+            }
+        }
+        let mut cleanup = WriteCleanupGuard {
+            slot: &slot,
+            inflight: &self.inflight_count,
+            armed: true,
+        };
+
         loop {
             let consumed_base = cur_job.expected_baseline;
+            let cur_doc_id = cur_job.session.doc_id;
             let res = execute_atomic_write(
                 cur_job.request_seq,
                 &cur_job.session,
@@ -290,12 +323,16 @@ impl SaveCoordinator {
             match &res {
                 Ok(outcome) => {
                     guard.latest_completed_seq = outcome.request_seq;
+                    guard.last_written_doc_id = Some(outcome.doc_id);
                     guard.last_consumed_baseline = consumed_base;
                     guard.last_written_fingerprint = Some(outcome.new_fingerprint);
                     guard.latest_outcome = Some(Ok(outcome.clone()));
                 }
                 Err(PdfCoreError::ExternalModification) => {
                     guard.latest_outcome = Some(Err(StoredSaveError::ExternalModification));
+                }
+                Err(PdfCoreError::SupersededSave) => {
+                    guard.latest_outcome = Some(Err(StoredSaveError::SupersededSave));
                 }
                 Err(err) => {
                     guard.latest_outcome = Some(Err(StoredSaveError::Other(err.to_string())));
@@ -304,11 +341,10 @@ impl SaveCoordinator {
 
             if let Some(mut next_pending) = guard.pending.take() {
                 if next_pending.request_seq >= guard.latest_completed_seq {
-                    // B2: If `next_pending` captured the same pre-save baseline `F0` that `cur_job` just updated to `F1`
-                    // (or `None`), chain its baseline forward to `Some(F1)` cleanly!
                     if let Ok(outcome) = &res {
-                        if next_pending.expected_baseline.is_none()
-                            || next_pending.expected_baseline == consumed_base
+                        if next_pending.session.doc_id == cur_doc_id
+                            && (next_pending.expected_baseline.is_none()
+                                || next_pending.expected_baseline == consumed_base)
                         {
                             next_pending.expected_baseline = Some(outcome.new_fingerprint);
                         }
@@ -320,6 +356,7 @@ impl SaveCoordinator {
             }
 
             guard.writing = false;
+            cleanup.armed = false;
             self.inflight_count.fetch_sub(1, Ordering::SeqCst);
             slot.cv.notify_all();
             return res;
@@ -505,6 +542,8 @@ mod tests {
         let baseline = FileFingerprint::from_path(&dest_pdf);
 
         let coord = Arc::new(SaveCoordinator::new());
+        let seq_older = coord.allocate_request_seq();
+        let seq_newer = coord.allocate_request_seq();
         let barrier = Arc::new(Barrier::new(2));
 
         let c1 = coord.clone();
@@ -512,7 +551,7 @@ mod tests {
         let p1 = dest_pdf.clone();
         let t_older = thread::spawn(move || {
             b1.wait();
-            c1.save_session_to_path(snap_older, &p1, baseline)
+            c1.save_session_with_seq(seq_older, snap_older, &p1, baseline)
         });
 
         let c2 = coord.clone();
@@ -520,8 +559,7 @@ mod tests {
         let p2 = dest_pdf.clone();
         let t_newer = thread::spawn(move || {
             b2.wait();
-            thread::sleep(std::time::Duration::from_millis(5));
-            c2.save_session_to_path(snap_newer, &p2, None)
+            c2.save_session_with_seq(seq_newer, snap_newer, &p2, None)
         });
 
         let r1 = t_older.join().unwrap();
@@ -620,13 +658,15 @@ mod tests {
         sess.commit_block_edit(blk_id, make_txt("并发第二次最新保存"), geom, None);
         let snap_b = sess.clone();
 
+        let seq_a = coord.allocate_request_seq();
+        let seq_b = coord.allocate_request_seq();
         let barrier = Arc::new(Barrier::new(2));
         let c_a = coord.clone();
         let b_a = barrier.clone();
         let p_a = dest_pdf.clone();
         let t_a = thread::spawn(move || {
             b_a.wait();
-            c_a.save_session_to_path(snap_a, &p_a, f_cur)
+            c_a.save_session_with_seq(seq_a, snap_a, &p_a, f_cur)
         });
 
         let c_b = coord.clone();
@@ -634,8 +674,7 @@ mod tests {
         let p_b = dest_pdf.clone();
         let t_b = thread::spawn(move || {
             b_b.wait();
-            thread::sleep(std::time::Duration::from_millis(2));
-            c_b.save_session_to_path(snap_b, &p_b, f_cur)
+            c_b.save_session_with_seq(seq_b, snap_b, &p_b, f_cur)
         });
 
         let ra = t_a.join().unwrap();
@@ -806,5 +845,97 @@ mod tests {
             saw_red_heading,
             "B5 failure: bottom-right scan patch extended to (0,0) and covered top-left native edit!"
         );
+    }
+
+    #[test]
+    fn test_r2_cross_document_stale_save_as_rejected() {
+        // R2-B4 + R2-N2: Document A allocates seq 1, Document B allocates seq 2 and finishes writing first.
+        // When Document A's delayed worker arrives with seq 1, it MUST NOT overwrite Document B!
+        let pdf_bytes = build_colored_card_pdf();
+        let (mut doc_a, _, _) =
+            open_pdf_session(DocumentId(101), pdf_bytes.clone(), None, LayoutGranularity::Paragraph)
+                .unwrap();
+        let (mut doc_b, _, _) =
+            open_pdf_session(DocumentId(202), pdf_bytes, None, LayoutGranularity::Paragraph)
+                .unwrap();
+
+        let bid_a = doc_a.blocks_on_page(0)[0].id;
+        let geom_a = doc_a.block(bid_a).unwrap().geometry;
+        doc_a.commit_block_edit(
+            bid_a,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "旧文档A不应覆盖B".to_string(),
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom_a,
+            None,
+        );
+
+        let bid_b = doc_b.blocks_on_page(0)[0].id;
+        let geom_b = doc_b.block(bid_b).unwrap().geometry;
+        doc_b.commit_block_edit(
+            bid_b,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "新文档B最终定稿".to_string(),
+                    font_family: "SimSun".to_string(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.3,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom_b,
+            None,
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!("pdf_rust_r2b4_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let dest = tmp_dir.join("shared_save_as.pdf");
+
+        let coord = SaveCoordinator::new();
+        let seq_a_older = coord.allocate_request_seq();
+        let seq_b_newer = coord.allocate_request_seq();
+        assert!(seq_b_newer > seq_a_older);
+
+        // Document B (newer seq) completes Save As first
+        let out_b = coord
+            .save_session_with_seq(seq_b_newer, doc_b, &dest, None)
+            .unwrap();
+        assert_eq!(out_b.doc_id, DocumentId(202));
+
+        // Document A (older seq, different DocumentId, Save As baseline None) arrives late -> MUST BE REJECTED!
+        let res_a = coord.save_session_with_seq(seq_a_older, doc_a, &dest, None);
+        assert!(
+            res_a.is_err(),
+            "R2-B4 failure: delayed older Save As from Document A was not rejected!"
+        );
+
+        let disk = fs::read(&dest).unwrap();
+        let reopened = Document::load_mem(&disk).unwrap();
+        let txt: String = interpret_page(&reopened, 0)
+            .unwrap()
+            .glyphs
+            .into_iter()
+            .map(|g| g.unicode)
+            .collect();
+        assert!(
+            txt.contains("新文档B最终定稿") && !txt.contains("旧文档A不应覆盖B"),
+            "R2-B4 failure: Document A overwrote Document B on disk! Got: {txt}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

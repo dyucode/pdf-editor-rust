@@ -432,12 +432,12 @@ impl FontCatalog {
         self.faces.get(key)
     }
 
-    /// Finds an embeddable catalog face with a verified non-zero glyph ID for `ch`.
-    pub fn resolve_verified_glyph(
+    /// Finds an embeddable catalog face with a verified non-zero glyph ID and exact EM advance for `ch` (fixes R2-M1).
+    pub fn resolve_verified_glyph_with_advance(
         &self,
         preferred_family: &str,
         ch: char,
-    ) -> Option<(FontFaceKey, u16, bool, bool)> {
+    ) -> Option<(FontFaceKey, u16, f64, bool, bool)> {
         let pref_lower = preferred_family.to_ascii_lowercase();
         let mut fallback_hit = None;
         for key in &self.ordered_keys {
@@ -448,8 +448,14 @@ impl FontCatalog {
             if let Ok(parsed) = ttf_parser::Face::parse(&entry.raw_bytes, entry.face_index) {
                 if let Some(gid) = parsed.glyph_index(ch) {
                     if gid.0 != 0 {
-                        let hit = (*key, gid.0, entry.bold, entry.italic);
-                        if entry.family_name.to_ascii_lowercase().contains(&pref_lower) {
+                        let adv_units = parsed
+                            .glyph_hor_advance(gid)
+                            .unwrap_or(entry.units_per_em);
+                        let adv_em = (adv_units as f64) / (entry.units_per_em.max(1) as f64);
+                        let hit = (*key, gid.0, adv_em, entry.bold, entry.italic);
+                        if !pref_lower.is_empty()
+                            && entry.family_name.to_ascii_lowercase().contains(&pref_lower)
+                        {
                             return Some(hit);
                         }
                         if fallback_hit.is_none() {

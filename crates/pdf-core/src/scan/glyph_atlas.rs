@@ -1,11 +1,20 @@
 use std::collections::HashMap;
 
 use image::{GenericImageView, RgbImage, Rgba, RgbaImage};
+use lopdf::Document;
 
+use crate::content::interpreter::extract_page_box_spec;
+use crate::content::xobjects::resolve_page_object_id;
 use crate::document::{EditableBlock, SourceAnchor};
-use crate::geometry::RectPt;
+use crate::geometry::{PageViewportTransform, RectPt, ScreenPoint};
+use crate::rendering::PageRenderer;
+use crate::Result;
 
 use super::mask::sample_deep_ink_and_paper;
+
+/// Canonical resolution shared identically between desktop live preview and PDF export so pixel-space
+/// character segmentation & gap-merging thresholds produce identical template sets (fixes R2-M6).
+pub const CANONICAL_GLYPH_ATLAS_DPI: f32 = 216.0;
 
 #[derive(Debug, Clone)]
 pub struct AuthenticGlyphTemplate {
@@ -20,6 +29,7 @@ pub struct AuthenticGlyphTemplate {
 
 #[derive(Debug, Clone, Default)]
 pub struct PageGlyphAtlas {
+    pub generation: u64,
     templates: HashMap<char, AuthenticGlyphTemplate>,
 }
 
@@ -288,6 +298,40 @@ impl PageGlyphAtlas {
 
         atlas
     }
+}
+
+pub fn extract_canonical_page_glyph_atlas_from_pdf(
+    source_pdf_bytes: &[u8],
+    page_index: u32,
+    blocks: &[&EditableBlock],
+    generation: u64,
+) -> Result<PageGlyphAtlas> {
+    if blocks.is_empty() {
+        return Ok(PageGlyphAtlas {
+            generation,
+            templates: HashMap::new(),
+        });
+    }
+    let doc = Document::load_mem(source_pdf_bytes)
+        .map_err(|e| crate::PdfCoreError::Parse(format!("Load PDF for canonical atlas failed: {e}")))?;
+    let page_id = resolve_page_object_id(&doc, page_index)?;
+    let spec = extract_page_box_spec(&doc, page_id);
+    let vp = PageViewportTransform {
+        spec,
+        page_origin_screen: ScreenPoint::new(0.0, 0.0),
+        zoom: 1.0,
+        pixels_per_point: 1.0,
+    };
+    let (pw_pt, ph_pt) = vp.page_dimensions_pt();
+    let bmp = PageRenderer::render_full_page_pdf_bytes(
+        source_pdf_bytes,
+        page_index,
+        CANONICAL_GLYPH_ATLAS_DPI,
+    )?;
+    let rgb = bmp.to_rgb_image();
+    let mut atlas = PageGlyphAtlas::extract_from_page(&rgb, pw_pt, ph_pt, blocks);
+    atlas.generation = generation;
+    Ok(atlas)
 }
 
 #[cfg(test)]

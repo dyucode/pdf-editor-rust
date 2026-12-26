@@ -329,6 +329,15 @@ pub fn fit_scanned_font_and_optics(
     let edge_ratio = mid_edge_px as f32 / (core_ink_px.max(1) as f32);
     let est_realism = (0.18 + edge_ratio * 0.48).clamp(0.18, 0.90);
 
+    // R2-N2: Skip visual candidate correlation when the recognized line exceeds our 96-character
+    // fitting window so a truncated candidate is never stretched across a longer full-line crop!
+    if first_line_char_len > probe_text.chars().count() {
+        let mut fb = fallback_for_text(catalog, first_line, sample.is_bold);
+        fb.scan_realism = est_realism;
+        fb.confidence = 0.20;
+        return fb;
+    }
+
     let tight_w = tx1 - tx0;
     let tight_h = ty1 - ty0;
     let target_aspect = tight_w as f32 / tight_h as f32;
@@ -1055,6 +1064,67 @@ mod tests {
         assert!(
             blue_ink_count >= 12,
             "Expected authentic blue pixels stamped from unedited sibling block via PageGlyphAtlas, got {blue_ink_count}"
+        );
+    }
+
+    #[test]
+    fn test_codex_r2_over_96_char_line_falls_back_conservatively() {
+        use crate::scan::{rasterize_layout_with_optics, sample_deep_ink_and_paper};
+
+        let mut cat = FontCatalog::load_essential_system_fonts(None);
+        let short_spans = vec![RichSpan {
+            text: "HEAVY123".into(),
+            font_family: "Arial".into(),
+            font_size_pt: 20.0,
+            color: ColorRgba::BLACK,
+            bold: true,
+            italic: false,
+        }];
+        let short_lay = shape_paragraph(
+            &mut cat,
+            &short_spans,
+            RectPt::new(0.0, 0.0, 220.0, 40.0),
+            1.2,
+            TextAlignment::Left,
+        );
+        let rgba = rasterize_layout_with_optics(
+            &mut cat,
+            &short_lay,
+            150.0,
+            &ScanRepairParams {
+                stroke_weight_delta: 0.75,
+                scan_realism: 0.2,
+                ..Default::default()
+            },
+            1024,
+            None,
+        )
+        .image;
+        let mut crop = RgbImage::from_pixel(rgba.width() + 12, rgba.height() + 12, Rgb([248, 248, 245]));
+        for y in 0..rgba.height() {
+            for x in 0..rgba.width() {
+                let p = rgba.get_pixel(x, y).0;
+                if p[3] > 30 {
+                    crop.put_pixel(x + 6, y + 6, Rgb([18, 18, 20]));
+                }
+            }
+        }
+        let sample = sample_deep_ink_and_paper(&crop);
+        let overlong_text = "A1B2C3D4-".repeat(16); // 144 chars > 96-char fitting window
+        let fit = fit_scanned_font_and_optics(&mut cat, &crop, &overlong_text, &sample);
+        assert_eq!(
+            fit.horiz_scale_pct, 100.0,
+            "R2-N2: >96-char line must conservatively keep 100% horiz_scale_pct"
+        );
+        assert_eq!(
+            fit.stroke_weight_delta, 0.0,
+            "R2-N2: >96-char line must conservatively skip mismatched stroke_weight_delta fitting, got {}",
+            fit.stroke_weight_delta
+        );
+        assert!(
+            fit.confidence <= 0.21,
+            "R2-N2: >96-char line must report conservative fallback confidence (<=0.20), got {}",
+            fit.confidence
         );
     }
 }

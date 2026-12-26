@@ -92,6 +92,9 @@ pub struct ParagraphEditingSession {
     redo_stack: Vec<DraftUndoSnapshot>,
     last_typing_burst_sec: Option<f64>,
     preview_tex: Option<(u64, f64, egui::TextureHandle)>,
+    /// Monotonic counter incremented on every draft mutation, undo, and redo — never restored
+    /// from snapshots so A -> B -> Undo -> A invalidates stale background jobs (fixes R2-M3).
+    pub mutation_counter: u64,
 }
 
 impl Default for ParagraphEditingSession {
@@ -129,6 +132,7 @@ impl Default for ParagraphEditingSession {
             redo_stack: Vec::new(),
             last_typing_burst_sec: None,
             preview_tex: None,
+            mutation_counter: 0,
         }
     }
 }
@@ -379,6 +383,21 @@ impl ParagraphEditingSession {
         self.preview_tex = None;
     }
 
+    pub fn current_preview_texture_hash(&self) -> Option<u64> {
+        self.preview_tex.as_ref().map(|(h, _, _)| *h)
+    }
+
+    /// Records a draft undo checkpoint before attaching an asynchronously completed AI patch so
+    /// immediate Ctrl+Z inside an active reopened editor undoes the patch cleanly (fixes R2-M3).
+    pub fn apply_incoming_synthesized_patch(&mut self, patch: SynthesizedScanPatch) {
+        self.undo_stack.push(self.capture_snapshot());
+        self.last_typing_burst_sec = None;
+        self.redo_stack.clear();
+        self.mutation_counter = self.mutation_counter.wrapping_add(1);
+        self.draft_synthesized_patch = Some(patch);
+        self.preview_tex = None;
+    }
+
     fn capture_snapshot(&self) -> DraftUndoSnapshot {
         DraftUndoSnapshot {
             spans: self.draft_spans.clone(),
@@ -396,6 +415,7 @@ impl ParagraphEditingSession {
     }
 
     fn restore_snapshot(&mut self, snap: DraftUndoSnapshot, catalog: &mut FontCatalog) {
+        self.mutation_counter = self.mutation_counter.wrapping_add(1);
         self.draft_spans = snap.spans;
         self.draft_line_height = snap.line_height_factor;
         self.draft_alignment = snap.alignment;
@@ -423,6 +443,7 @@ impl ParagraphEditingSession {
         }
         self.last_typing_burst_sec = typing_time_sec;
         self.redo_stack.clear();
+        self.mutation_counter = self.mutation_counter.wrapping_add(1);
     }
 
     pub fn record_external_geometry_checkpoint(&mut self) {
@@ -432,6 +453,7 @@ impl ParagraphEditingSession {
     pub fn update_geometry_live(&mut self, new_geom: ParagraphGeometry, catalog: &mut FontCatalog) {
         if self.draft_geometry != new_geom {
             self.draft_synthesized_patch = None;
+            self.mutation_counter = self.mutation_counter.wrapping_add(1);
         }
         self.draft_geometry = new_geom;
         self.layout_mode = ParagraphLayoutMode::EditedReflow;
@@ -1430,8 +1452,12 @@ impl ParagraphEditingSession {
                 ((render_params.stroke_weight_delta * 100.0).round() as i32).hash(&mut hasher);
                 ((render_params.horiz_scale_pct * 10.0).round() as i32).hash(&mut hasher);
                 render_params.prefer_same_page_glyphs.hash(&mut hasher);
-                (page_glyph_atlas.is_some() && render_params.prefer_same_page_glyphs)
-                    .hash(&mut hasher);
+                let active_atlas_gen = if render_params.prefer_same_page_glyphs {
+                    page_glyph_atlas.map(|a| a.generation).unwrap_or(0)
+                } else {
+                    0
+                };
+                active_atlas_gen.hash(&mut hasher);
                 render_params.grain_seed.hash(&mut hasher);
                 let key_hash = hasher.finish();
 

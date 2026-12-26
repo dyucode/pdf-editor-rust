@@ -569,6 +569,26 @@ pub fn render_scan_edits_preview_with_atlas_blocks(
     atlas_source_blocks: &[&EditableBlock],
     catalog: &mut FontCatalog,
 ) -> RgbImage {
+    render_scan_edits_preview_with_optional_atlas(
+        source_page_rgb,
+        page_width_pt,
+        page_height_pt,
+        blocks_in_z_order,
+        atlas_source_blocks,
+        None,
+        catalog,
+    )
+}
+
+pub fn render_scan_edits_preview_with_optional_atlas(
+    source_page_rgb: &RgbImage,
+    page_width_pt: f64,
+    page_height_pt: f64,
+    blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    atlas_source_blocks: &[&EditableBlock],
+    precomputed_atlas: Option<&PageGlyphAtlas>,
+    catalog: &mut FontCatalog,
+) -> RgbImage {
     let mut working = source_page_rgb.clone();
     if blocks_in_z_order.is_empty() {
         return working;
@@ -641,13 +661,18 @@ pub fn render_scan_edits_preview_with_atlas_blocks(
     let any_wants_atlas = blocks_in_z_order
         .iter()
         .any(|(b, _)| b.scan_params.prefer_same_page_glyphs && b.active_synthesized_patch().is_none());
-    let page_atlas = if any_wants_atlas {
+    let owned_atlas = if any_wants_atlas && precomputed_atlas.is_none() {
         Some(PageGlyphAtlas::extract_from_page(
             source_page_rgb,
             page_width_pt,
             page_height_pt,
             atlas_source_blocks,
         ))
+    } else {
+        None
+    };
+    let page_atlas_ref = if any_wants_atlas {
+        precomputed_atlas.or(owned_atlas.as_ref())
     } else {
         None
     };
@@ -677,7 +702,7 @@ pub fn render_scan_edits_preview_with_atlas_blocks(
             eff_dpi,
             &eff_params,
             MAX_PARAGRAPH_TEXTURE_SIDE,
-            page_atlas.as_ref(),
+            page_atlas_ref,
         );
         let rgba = &raster.image;
         let src_scale = raster.pixels_per_point.max(1e-6);
@@ -848,6 +873,26 @@ pub fn composite_scan_edits_onto_page_with_atlas(
     atlas_source_blocks: &[&EditableBlock],
     catalog: &mut FontCatalog,
 ) -> Result<()> {
+    composite_scan_edits_onto_page_with_precomputed_atlas(
+        doc,
+        page_index,
+        source_page_rgb,
+        blocks_in_z_order,
+        atlas_source_blocks,
+        None,
+        catalog,
+    )
+}
+
+pub fn composite_scan_edits_onto_page_with_precomputed_atlas(
+    doc: &mut Document,
+    page_index: u32,
+    source_page_rgb: &RgbImage,
+    blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    atlas_source_blocks: &[&EditableBlock],
+    precomputed_atlas: Option<&PageGlyphAtlas>,
+    catalog: &mut FontCatalog,
+) -> Result<()> {
     if blocks_in_z_order.is_empty() {
         return Ok(());
     }
@@ -877,12 +922,13 @@ pub fn composite_scan_edits_onto_page_with_atlas(
     let (page_w_pt, page_h_pt) = viewport.page_dimensions_pt();
 
     // 1. Render composite from source raster at source-aware resolution
-    let composited = render_scan_edits_preview_with_atlas_blocks(
+    let composited = render_scan_edits_preview_with_optional_atlas(
         source_page_rgb,
         page_w_pt,
         page_h_pt,
         blocks_in_z_order,
         atlas_source_blocks,
+        precomputed_atlas,
         catalog,
     );
 

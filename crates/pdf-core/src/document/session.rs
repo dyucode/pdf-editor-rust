@@ -16,6 +16,7 @@ pub struct DocumentSession {
     pub source_bytes: Arc<[u8]>,
     history: RevisionHistory,
     baseline_scan_params: BTreeMap<BlockId, ScanRepairParams>,
+    ocr_atlas_generation: u64,
     next_revision_num: u64,
     next_block_num: u64,
     next_z_order: u64,
@@ -47,11 +48,34 @@ impl DocumentSession {
             source_bytes: Arc::from(source_bytes.into_boxed_slice()),
             history: RevisionHistory::new(initial),
             baseline_scan_params,
+            ocr_atlas_generation: 1,
             next_revision_num: 1,
             next_block_num: max_block + 1,
             next_z_order: max_z + 1,
             saved_revision: RevisionId(0),
         }
+    }
+
+    pub fn ocr_atlas_generation(&self) -> u64 {
+        self.ocr_atlas_generation
+    }
+
+    /// Returns all OCR/ScanRegion blocks on `page_index` (including blocks later edited or deleted in
+    /// `current`), sorted deterministically by `BlockId`, so canonical `PageGlyphAtlas` extraction
+    /// shares an identical eligible source set between live preview and PDF export (fixes R2-M4 & R2-M6).
+    pub fn atlas_source_blocks(&self, page_index: u32) -> Vec<&EditableBlock> {
+        let mut out: Vec<&EditableBlock> = self
+            .history
+            .current()
+            .blocks
+            .values()
+            .filter(|b| {
+                b.source.page_index() == page_index
+                    && matches!(b.source, SourceAnchor::ScanRegion { .. })
+            })
+            .collect();
+        out.sort_by_key(|b| b.id);
+        out
     }
 
     fn compute_block_dirty(&self, blk: &EditableBlock) -> bool {
@@ -178,6 +202,7 @@ impl DocumentSession {
             self.baseline_scan_params.insert(blk.id, blk.scan_params);
             assigned.push(blk);
         }
+        self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
         self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.retain(|_, existing| {
                 let is_replaceable_pure_ocr = existing.source.page_index() == page_index
@@ -325,6 +350,7 @@ impl DocumentSession {
         block.original_content = block.current.clone();
         block.original_geometry = block.geometry;
         self.baseline_scan_params.insert(id, block.scan_params);
+        self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
         self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.insert(id, block.clone());
         });
@@ -346,6 +372,7 @@ impl DocumentSession {
 
         let mut next_blocks = self.history.current().blocks.clone();
         next_blocks.insert(id, block);
+        self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
         self.history.push(RevisionSnapshot {

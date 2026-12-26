@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use image::imageops::FilterType;
-use image::{GenericImageView, ImageFormat, ImageReader, Limits};
+use image::{GenericImageView, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use pdf_core::content::interpreter::extract_page_box_spec;
 use pdf_core::content::xobjects::resolve_page_object_id;
 use pdf_core::document::{BlockId, DocumentSession, ScanRepairParams, SourceAnchor};
@@ -68,9 +68,12 @@ impl Default for AiFontProviderConfig {
     }
 }
 
+pub const DEFAULT_OPENAI_IMAGE_EDIT_MODEL: &str = "gpt-image-2.5-sunburst";
+pub const DEFAULT_GEMINI_IMAGE_EDIT_MODEL: &str = "gemini-nano-banana-2.1";
+
 impl AiFontProviderConfig {
     /// Resets endpoint, model, and credential state whenever switching to a different provider
-    /// kind so credentials or custom remote endpoints never leak across providers (fixes B2).
+    /// kind so credentials or custom remote endpoints never leak across providers (fixes B2 & R2-M1).
     pub fn apply_preset_if_switching(&mut self, new_kind: AiFontProviderKind) {
         if self.kind == new_kind {
             return;
@@ -89,11 +92,11 @@ impl AiFontProviderConfig {
             }
             AiFontProviderKind::OpenAiCompatible => {
                 self.endpoint_url = "https://api.openai.com/v1".to_string();
-                self.model_name = "gpt-image-1".to_string();
+                self.model_name = DEFAULT_OPENAI_IMAGE_EDIT_MODEL.to_string();
             }
             AiFontProviderKind::GeminiApi => {
                 self.endpoint_url = "https://generativelanguage.googleapis.com".to_string();
-                self.model_name = "gemini-nano-banana-2.1".to_string();
+                self.model_name = DEFAULT_GEMINI_IMAGE_EDIT_MODEL.to_string();
             }
         }
     }
@@ -138,16 +141,136 @@ pub fn synthesize_with_config(
     provider.synthesize(req)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CloudCanvasFraming {
+    canvas_w: u32,
+    canvas_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    placed_w: u32,
+    placed_h: u32,
+    openai_size: &'static str,
+}
+
+/// Pads narrow horizontal (`> 1.85:1`) or tall vertical (`< 1:1.85`) clean paper strips onto a
+/// cloud-compatible `3:2` (`1536x1024`) or `2:3` (`1024x1536`) framing canvas so cloud image-edit
+/// endpoints return an undistorted canvas from which the exact strip can be extracted (fixes R2-M2).
+fn prepare_cloud_framed_background(
+    clean_bg_png: &[u8],
+    target_w: u32,
+    target_h: u32,
+) -> Result<(Vec<u8>, Option<CloudCanvasFraming>), String> {
+    let tw = target_w.max(4);
+    let th = target_h.max(4);
+    let aspect = tw as f64 / th as f64;
+    if (0.55..=1.85).contains(&aspect) {
+        return Ok((clean_bg_png.to_vec(), None));
+    }
+
+    let bg_img = image::load_from_memory(clean_bg_png)
+        .map_err(|e| format!("解析待填充干净底纹 PNG 失败: {e}"))?
+        .to_rgba8();
+
+    let (ratio_num, ratio_den, openai_size) = if tw >= th {
+        (3u32, 2u32, "1536x1024")
+    } else {
+        (2u32, 3u32, "1024x1536")
+    };
+    let max_canvas_w = if ratio_num == 3 { 1536u32 } else { 1024u32 };
+    let max_canvas_h = if ratio_num == 3 { 1024u32 } else { 1536u32 };
+    let fit_scale = ((max_canvas_w - 32) as f64 / bg_img.width().max(1) as f64)
+        .min((max_canvas_h - 32) as f64 / bg_img.height().max(1) as f64)
+        .min(1.0);
+    let placed_img = if fit_scale < 0.999 {
+        let pw = ((bg_img.width() as f64 * fit_scale).round() as u32).max(4);
+        let ph = ((bg_img.height() as f64 * fit_scale).round() as u32).max(4);
+        image::imageops::resize(&bg_img, pw, ph, FilterType::Lanczos3)
+    } else {
+        bg_img
+    };
+    let (placed_w, placed_h) = (placed_img.width(), placed_img.height());
+
+    let min_w = (placed_w + 24).max(96);
+    let min_h = (placed_h + 24).max(64);
+    let unit = ((min_w as f64 / ratio_num as f64).max(min_h as f64 / ratio_den as f64)).ceil() as u32;
+    let canvas_w = (unit * ratio_num).clamp(placed_w + 8, max_canvas_w);
+    let canvas_h = (unit * ratio_den).clamp(placed_h + 8, max_canvas_h);
+    let pad_x = (canvas_w - placed_w) / 2;
+    let pad_y = (canvas_h - placed_h) / 2;
+
+    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, Rgba([214, 218, 224, 255]));
+    if pad_x >= 1 && pad_y >= 1 {
+        let bx0 = pad_x - 1;
+        let by0 = pad_y - 1;
+        let bx1 = (pad_x + placed_w).min(canvas_w - 1);
+        let by1 = (pad_y + placed_h).min(canvas_h - 1);
+        for x in bx0..=bx1 {
+            canvas.put_pixel(x, by0, Rgba([180, 186, 196, 255]));
+            canvas.put_pixel(x, by1, Rgba([180, 186, 196, 255]));
+        }
+        for y in by0..=by1 {
+            canvas.put_pixel(bx0, y, Rgba([180, 186, 196, 255]));
+            canvas.put_pixel(bx1, y, Rgba([180, 186, 196, 255]));
+        }
+    }
+    for y in 0..placed_h {
+        for x in 0..placed_w {
+            canvas.put_pixel(pad_x + x, pad_y + y, *placed_img.get_pixel(x, y));
+        }
+    }
+
+    let mut out_png = Cursor::new(Vec::new());
+    canvas
+        .write_to(&mut out_png, ImageFormat::Png)
+        .map_err(|e| format!("编码云端适配画布 PNG 失败: {e}"))?;
+
+    Ok((
+        out_png.into_inner(),
+        Some(CloudCanvasFraming {
+            canvas_w,
+            canvas_h,
+            pad_x,
+            pad_y,
+            placed_w,
+            placed_h,
+            openai_size,
+        }),
+    ))
+}
+
 fn build_style_transfer_prompt(req: &FontSynthesisRequest) -> String {
-    format!(
-        "Task: Scanned document font style reproduction. Image 1 is the original scanned text reference (original text: \"{}\") showing the exact target typeface, stroke terminals, weight, ink color, optical blur, and scanner texture. Image 2 is the clean erased paper background patch ({}x{} px) where the replacement text belongs. Render ONLY the exact replacement text \"{}\" onto Image 2 (keeping identical {}x{} dimensions and paper background), matching Image 1's exact font family, stroke thickness, ink color, and scan sharpness. Do not add extra words, borders, or annotations.",
-        req.source_text.trim(),
-        req.target_width_px,
-        req.target_height_px,
-        req.target_text.trim(),
-        req.target_width_px,
-        req.target_height_px,
-    )
+    build_style_transfer_prompt_with_framing(req, None)
+}
+
+fn build_style_transfer_prompt_with_framing(
+    req: &FontSynthesisRequest,
+    framing: Option<&CloudCanvasFraming>,
+) -> String {
+    if let Some(fr) = framing {
+        format!(
+            "Task: Scanned document font style reproduction. Image 1 is the original scanned text reference (original text: \"{}\") showing the exact target typeface, stroke terminals, weight, ink color, optical blur, and scanner texture. Image 2 is a {}x{} framing canvas containing the clean erased paper strip centered at (x={}, y={}, width={}, height={}) surrounded by a neutral gray studio matte. Keep the exact full {}x{} canvas framing unchanged and render ONLY the exact replacement text \"{}\" inside that centered paper strip, matching Image 1's exact font family, stroke thickness, ink color, and scan sharpness. Do not alter the outer gray matte or add extra words.",
+            req.source_text.trim(),
+            fr.canvas_w,
+            fr.canvas_h,
+            fr.pad_x,
+            fr.pad_y,
+            fr.placed_w,
+            fr.placed_h,
+            fr.canvas_w,
+            fr.canvas_h,
+            req.target_text.trim(),
+        )
+    } else {
+        format!(
+            "Task: Scanned document font style reproduction. Image 1 is the original scanned text reference (original text: \"{}\") showing the exact target typeface, stroke terminals, weight, ink color, optical blur, and scanner texture. Image 2 is the clean erased paper background patch ({}x{} px) where the replacement text belongs. Render ONLY the exact replacement text \"{}\" onto Image 2 (keeping identical {}x{} dimensions and paper background), matching Image 1's exact font family, stroke thickness, ink color, and scan sharpness. Do not add extra words, borders, or annotations.",
+            req.source_text.trim(),
+            req.target_width_px,
+            req.target_height_px,
+            req.target_text.trim(),
+            req.target_width_px,
+            req.target_height_px,
+        )
+    }
 }
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -316,6 +439,16 @@ fn decode_and_normalize_response_image(
     target_h: u32,
     provider_label: &str,
 ) -> Result<FontSynthesisResponse, String> {
+    decode_and_normalize_response_image_with_framing(b64_raw, target_w, target_h, None, provider_label)
+}
+
+fn decode_and_normalize_response_image_with_framing(
+    b64_raw: &str,
+    target_w: u32,
+    target_h: u32,
+    framing: Option<&CloudCanvasFraming>,
+    provider_label: &str,
+) -> Result<FontSynthesisResponse, String> {
     let trimmed = b64_raw.trim();
     let payload = if let Some(idx) = trimmed.find(";base64,") {
         &trimmed[idx + 8..]
@@ -346,12 +479,41 @@ fn decode_and_normalize_response_image(
     limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC_BYTES);
     reader.limits(limits);
 
-    let dyn_img = reader
+    let mut dyn_img = reader
         .decode()
         .map_err(|e| format!("{provider_label} 返回的图像超出尺寸限制或无法解析: {e}"))?;
-    let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
+    let (mut src_w, mut src_h) = (dyn_img.width(), dyn_img.height());
     if src_w < 2 || src_h < 2 {
         return Err(format!("{provider_label} 返回的图像尺寸过小 ({src_w}x{src_h})"));
+    }
+
+    // R2-M2: If we sent a padded 3:2 / 2:3 cloud framing canvas and the provider returned a canvas
+    // matching that framing aspect ratio, extract the exact centered paper strip before resizing!
+    if let Some(fr) = framing {
+        let raw_aspect = src_w as f64 / src_h as f64;
+        let canvas_aspect = fr.canvas_w as f64 / fr.canvas_h.max(1) as f64;
+        let canvas_ratio = if raw_aspect >= canvas_aspect {
+            raw_aspect / canvas_aspect.max(1e-4)
+        } else {
+            canvas_aspect / raw_aspect.max(1e-4)
+        };
+        if canvas_ratio <= 1.35 {
+            let nx = fr.pad_x as f64 / fr.canvas_w.max(1) as f64;
+            let ny = fr.pad_y as f64 / fr.canvas_h.max(1) as f64;
+            let nw = fr.placed_w as f64 / fr.canvas_w.max(1) as f64;
+            let nh = fr.placed_h as f64 / fr.canvas_h.max(1) as f64;
+            let cx = ((nx * src_w as f64).round() as u32).min(src_w.saturating_sub(2));
+            let cy = ((ny * src_h as f64).round() as u32).min(src_h.saturating_sub(2));
+            let cw = ((nw * src_w as f64).round() as u32)
+                .max(2)
+                .min(src_w.saturating_sub(cx));
+            let ch = ((nh * src_h as f64).round() as u32)
+                .max(2)
+                .min(src_h.saturating_sub(cy));
+            dyn_img = dyn_img.crop_imm(cx, cy, cw, ch);
+            src_w = dyn_img.width();
+            src_h = dyn_img.height();
+        }
     }
 
     let tw = target_w.clamp(4, MAX_DECODED_IMAGE_SIDE);
@@ -385,27 +547,32 @@ fn decode_and_normalize_response_image(
 fn sanitize_error_snippet(raw: &str, secret_to_redact: &str) -> String {
     let mut s = raw.to_string();
     let trimmed_secret = secret_to_redact.trim();
-    if trimmed_secret.len() >= 4 {
+    if !trimmed_secret.is_empty() {
         s = s.replace(trimmed_secret, "[REDACTED]");
     }
-    // Strip URL query parameters if echoed by transport errors
-    while let Some(q_idx) = s.find('?') {
-        let end = s[q_idx..]
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
-            .map(|off| q_idx + off)
-            .unwrap_or(s.len());
-        s.replace_range(q_idx..end, "?[REDACTED]");
-        if end >= s.len() {
+    // R2-N1: Single-pass sanitizer redacting EVERY `?query...` segment across multiple URLs!
+    let mut out = String::with_capacity(s.len().min(256));
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '?' {
+            out.push_str("?[REDACTED]");
+            while let Some(&nc) = chars.peek() {
+                if nc.is_whitespace() || matches!(nc, '"' | '\'' | ')' | ']' | '>' | ';' | ',') {
+                    break;
+                }
+                chars.next();
+            }
+        } else if c.is_control() {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        if out.chars().count() >= 180 {
             break;
         }
-        break;
     }
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(160)
-        .collect();
-    cleaned.trim().to_string()
+    let capped: String = out.chars().take(160).collect();
+    capped.trim().to_string()
 }
 
 fn format_ureq_error(label: &str, err: ureq::Error, api_key: &str) -> String {
@@ -514,17 +681,22 @@ impl FontSynthesisProvider for OpenAiCompatibleFontProvider {
         };
 
         let model = if self.cfg.model_name.trim().is_empty() {
-            "gpt-image-1"
+            DEFAULT_OPENAI_IMAGE_EDIT_MODEL
         } else {
             self.cfg.model_name.trim()
         };
-        let prompt = build_style_transfer_prompt(req);
+        let (framed_bg_png, framing) = prepare_cloud_framed_background(
+            &req.clean_background_png,
+            req.target_width_px,
+            req.target_height_px,
+        )?;
+        let prompt = build_style_transfer_prompt_with_framing(req, framing.as_ref());
         let agent = build_agent(self.cfg.timeout_secs)?;
 
         // Standard OpenAI `/v1/images/edits` multipart/form-data with both reference & background PNGs
         let boundary = format!("----PdfEditorFontBoundary{}", std::process::id());
         let mut mp = Vec::with_capacity(
-            req.reference_crop_png.len() + req.clean_background_png.len() + 2048,
+            req.reference_crop_png.len() + framed_bg_png.len() + 2048,
         );
         let write_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
             buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -548,11 +720,14 @@ impl FontSynthesisProvider for OpenAiCompatibleFontProvider {
         write_field(&mut mp, "prompt", &prompt);
         if model.to_ascii_lowercase().starts_with("gpt-image") {
             write_field(&mut mp, "output_format", "png");
+            if let Some(fr) = &framing {
+                write_field(&mut mp, "size", fr.openai_size);
+            }
         } else {
             write_field(&mut mp, "response_format", "b64_json");
         }
         write_png(&mut mp, "image[]", "reference_font.png", &req.reference_crop_png);
-        write_png(&mut mp, "image[]", "clean_paper.png", &req.clean_background_png);
+        write_png(&mut mp, "image[]", "clean_paper.png", &framed_bg_png);
         mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
         let resp = agent
@@ -568,10 +743,11 @@ impl FontSynthesisProvider for OpenAiCompatibleFontProvider {
         let val = read_bounded_json_response(resp, "OpenAI API")?;
         let b64 = extract_base64_image_from_json(&val)
             .ok_or_else(|| "OpenAI 兼容接口未返回 data[0].b64_json 图像数据".to_string())?;
-        decode_and_normalize_response_image(
+        decode_and_normalize_response_image_with_framing(
             &b64,
             req.target_width_px,
             req.target_height_px,
+            framing.as_ref(),
             "OpenAI API",
         )
     }
@@ -598,14 +774,19 @@ impl FontSynthesisProvider for GeminiFontProvider {
             format!("{base}/v1beta/interactions")
         };
         let model = if self.cfg.model_name.trim().is_empty() {
-            "gemini-nano-banana-2.1"
+            DEFAULT_GEMINI_IMAGE_EDIT_MODEL
         } else {
             self.cfg.model_name.trim()
         };
 
+        let (framed_bg_png, framing) = prepare_cloud_framed_background(
+            &req.clean_background_png,
+            req.target_width_px,
+            req.target_height_px,
+        )?;
         let ref_b64 = base64::engine::general_purpose::STANDARD.encode(&req.reference_crop_png);
-        let bg_b64 = base64::engine::general_purpose::STANDARD.encode(&req.clean_background_png);
-        let prompt = build_style_transfer_prompt(req);
+        let bg_b64 = base64::engine::general_purpose::STANDARD.encode(&framed_bg_png);
+        let prompt = build_style_transfer_prompt_with_framing(req, framing.as_ref());
 
         let body = serde_json::json!({
             "model": model,
@@ -631,10 +812,11 @@ impl FontSynthesisProvider for GeminiFontProvider {
         let val = read_bounded_json_response(resp, "Gemini API")?;
         let b64 = extract_base64_image_from_json(&val)
             .ok_or_else(|| "Gemini API 响应中未找到生成的图像内容".to_string())?;
-        decode_and_normalize_response_image(
+        decode_and_normalize_response_image_with_framing(
             &b64,
             req.target_width_px,
             req.target_height_px,
+            framing.as_ref(),
             "Gemini API",
         )
     }
@@ -1063,6 +1245,119 @@ mod tests {
         assert!(
             sq_res.is_err(),
             "N3 regression: 1:1 square image returned for 15:1 text line was stretched instead of rejected!"
+        );
+    }
+
+    #[test]
+    fn test_codex_r2_openai_model_cloud_narrow_line_framing_multi_query_sanitization_and_limits() {
+        // 1. R2-M1: Official OpenAI preset & empty-model fallback must use active `gpt-image-2.5-sunburst` (not retired `gpt-image-1`)!
+        let mut preset_cfg = AiFontProviderConfig::default();
+        preset_cfg.apply_preset_if_switching(AiFontProviderKind::OpenAiCompatible);
+        assert_eq!(
+            preset_cfg.model_name, "gpt-image-2.5-sunburst",
+            "R2-M1: OpenAI preset selected retired model {}",
+            preset_cfg.model_name
+        );
+
+        // 2. R2-M2: Narrow 360x24 (15:1) text line sent to OpenAiCompatible / GeminiApi must succeed
+        // when the cloud API returns a standard 1536x1024 (3:2) landscape canvas, extracting the centered strip without distortion!
+        let bg_in = make_sample_png(360, 24, [246, 245, 240, 255]);
+        let ref_in = make_sample_png(120, 24, [246, 245, 240, 255]);
+        let narrow_req = FontSynthesisRequest {
+            reference_crop_png: ref_in,
+            clean_background_png: bg_in,
+            source_text: "CERT-2024-0018".into(),
+            target_text: "CERT-2026-9942".into(),
+            target_width_px: 360,
+            target_height_px: 24,
+        };
+
+        let mut cloud_canvas = RgbaImage::from_pixel(1536, 1024, Rgba([214, 218, 224, 255]));
+        // Paint bright blue ink strictly inside the centered strip (`y` around `512`, height `~94px`)
+        for y in 470..554 {
+            for x in 100..1436 {
+                cloud_canvas.put_pixel(x, y, Rgba([20, 70, 215, 255]));
+            }
+        }
+        let mut cloud_png = std::io::Cursor::new(Vec::new());
+        cloud_canvas
+            .write_to(&mut cloud_png, ImageFormat::Png)
+            .unwrap();
+        let cloud_b64 = base64::engine::general_purpose::STANDARD.encode(cloud_png.into_inner());
+
+        let (oai_url, oai_srv) =
+            spawn_one_shot_http_server(format!(r#"{{"data":[{{"b64_json":"{cloud_b64}"}}]}}"#));
+        let oai_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::OpenAiCompatible,
+            endpoint_url: format!("{oai_url}/v1"),
+            api_key: "sk-test-cloud-framing".into(),
+            model_name: String::new(), // exercises empty-model fallback too!
+            timeout_secs: 10,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        let cloud_res = synthesize_with_config(&oai_cfg, &narrow_req)
+            .expect("R2-M2: 1536x1024 cloud output for 360x24 narrow line must be unpadded & accepted!");
+        let captured_oai = oai_srv.join().unwrap();
+        assert!(
+            captured_oai.contains("gpt-image-2.5-sunburst"),
+            "R2-M1: empty OpenAI model fallback did not default to gpt-image-2.5-sunburst!"
+        );
+        assert_eq!((cloud_res.rgba_width, cloud_res.rgba_height), (360, 24));
+        let center_idx = ((12 * 360 + 180) * 4) as usize;
+        assert!(
+            cloud_res.rgba_pixels[center_idx + 2] > cloud_res.rgba_pixels[center_idx] + 100,
+            "R2-M2: extracted strip center pixel did not match central strip ink!"
+        );
+
+        // 3. R2-N1: Multi-occurrence query parameter sanitization in error snippets!
+        let sanitized = sanitize_error_snippet(
+            "Upstream https://a.example/v1?api_key=SEC_ONE failed; fallback https://b.example/v2?token=SEC_TWO&x=1 also failed with key MYKEY",
+            "MYKEY",
+        );
+        assert!(
+            !sanitized.contains("SEC_ONE")
+                && !sanitized.contains("SEC_TWO")
+                && !sanitized.contains("MYKEY"),
+            "R2-N1: multi-query sanitization leaked parameters: {sanitized}"
+        );
+
+        // 4. R2-N3: Direct error-category assertions for incompatible endpoints, oversized base64, and oversized PNG dimensions!
+        for bad_ep in [
+            "http://127.0.0.1:9/v1/responses",
+            "http://127.0.0.1:9/v1/images/generations",
+        ] {
+            let bad_cfg = AiFontProviderConfig {
+                kind: AiFontProviderKind::OpenAiCompatible,
+                endpoint_url: bad_ep.into(),
+                api_key: "sk-test".into(),
+                model_name: "gpt-image-2.5-sunburst".into(),
+                timeout_secs: 5,
+                persist_api_key: false,
+                allow_lan_local_http: false,
+            };
+            let err = synthesize_with_config(&bad_cfg, &narrow_req).unwrap_err();
+            assert!(
+                err.contains("/v1/images/edits"),
+                "R2-N3: expected protocol validation error mentioning /v1/images/edits, got: {err}"
+            );
+        }
+
+        let huge_b64 = "A".repeat(MAX_BASE64_PAYLOAD_BYTES + 32);
+        let b64_err =
+            decode_and_normalize_response_image(&huge_b64, 48, 20, "本地模型").unwrap_err();
+        assert!(
+            b64_err.contains("超过安全大小上限"),
+            "R2-N3: expected base64 budget error, got: {b64_err}"
+        );
+
+        let oversized_png = make_sample_png(MAX_DECODED_IMAGE_SIDE + 64, 32, [0, 0, 0, 255]);
+        let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_png);
+        let dim_err =
+            decode_and_normalize_response_image(&oversized_b64, 120, 20, "本地模型").unwrap_err();
+        assert!(
+            dim_err.contains("超出尺寸限制或无法解析"),
+            "R2-N3: expected image dimension limit error, got: {dim_err}"
         );
     }
 }

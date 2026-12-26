@@ -9,7 +9,10 @@ use crate::document::{
 };
 use crate::geometry::{PageViewportTransform, ScreenPoint};
 use crate::rendering::PageRenderer;
-use crate::scan::{composite_scan_edits_onto_page_with_atlas, EffectiveScanResolution};
+use crate::scan::{
+    composite_scan_edits_onto_page_with_precomputed_atlas,
+    extract_canonical_page_glyph_atlas_from_pdf, EffectiveScanResolution,
+};
 use crate::typography::{
     embed_shaped_paragraph, resolve_paragraph_layout, FontCatalog, ParagraphLayout,
 };
@@ -227,14 +230,28 @@ pub fn materialize_revision_for_page(
                 .zip(shaped_layouts.iter())
                 .map(|(b, l)| (b, l.as_ref()))
                 .collect();
-            let all_page_blocks = session.blocks_at_revision(revision, page_idx);
+            let atlas_blocks = session.atlas_source_blocks(page_idx);
+            let any_wants_atlas = scan_blocks
+                .iter()
+                .any(|b| b.scan_params.prefer_same_page_glyphs && b.active_synthesized_patch().is_none());
+            let canonical_atlas = if any_wants_atlas {
+                Some(extract_canonical_page_glyph_atlas_from_pdf(
+                    &session.source_bytes,
+                    page_idx,
+                    &atlas_blocks,
+                    session.ocr_atlas_generation(),
+                )?)
+            } else {
+                None
+            };
 
-            composite_scan_edits_onto_page_with_atlas(
+            composite_scan_edits_onto_page_with_precomputed_atlas(
                 &mut doc,
                 page_idx,
                 &base_rgb,
                 &pairs,
-                &all_page_blocks,
+                &atlas_blocks,
+                canonical_atlas.as_ref(),
                 catalog,
             )?;
         }

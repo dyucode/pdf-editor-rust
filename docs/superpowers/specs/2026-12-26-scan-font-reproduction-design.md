@@ -17,7 +17,7 @@ The user approved a two-tier architecture:
    - Provide a unified `FontSynthesisProvider` abstraction and persistent configuration UI supporting:
      - `Disabled` (default — 100% zero network calls)
      - `LocalHttp` (local GPU sidecar such as `FontDiffuser` on RTX 5070 or local Ollama multimodal endpoint on `127.0.0.1`)
-     - `OpenAiCompatible` (custom `Base URL` + `API Key` + `Model`, e.g. `gpt-image-1` `/v1/images/edits`)
+     - `OpenAiCompatible` (custom `Base URL` + `API Key` + `Model`, default `gpt-image-2.5-sunburst` via `/v1/images/edits`)
      - `GeminiApi` (Google Gemini Interactions REST API `v1beta/interactions` with `gemini-nano-banana-2.1` / `gemini-nano-banana-3`)
    - Synthesized RGBA patches attach to `EditableBlock` inside revision history (full Undo/Redo support) and automatically clear back to live editable text if the user subsequently modifies the block's text.
 

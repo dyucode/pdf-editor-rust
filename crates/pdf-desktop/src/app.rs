@@ -99,6 +99,7 @@ enum AsyncAiSynthMessage {
         request_gen: u64,
         expected_revision: RevisionId,
         expected_block_version: u64,
+        expected_editor_mutation: u64,
         block_id: BlockId,
         expected_plain_text: String,
         result: Result<SynthesizedScanPatch, String>,
@@ -201,7 +202,9 @@ pub struct PdfEditorApp {
     ai_rx: Receiver<AsyncAiSynthMessage>,
     pub inflight_ai_synth: Arc<AtomicUsize>,
     ai_synth_generation: u64,
-    cached_page_glyph_atlas: Option<((DocumentId, u32, usize), pdf_core::scan::PageGlyphAtlas)>,
+    cached_page_glyph_atlas: Option<((DocumentId, u32, u64), pdf_core::scan::PageGlyphAtlas)>,
+    requested_page_atlases: HashSet<(DocumentId, u32, u64)>,
+    failed_page_atlases: HashSet<(DocumentId, u32, u64)>,
 
     scheduler: Option<PriorityScheduler>,
     generation: u64,
@@ -281,6 +284,8 @@ impl PdfEditorApp {
             inflight_ai_synth: Arc::new(AtomicUsize::new(0)),
             ai_synth_generation: 0,
             cached_page_glyph_atlas: None,
+            requested_page_atlases: HashSet::new(),
+            failed_page_atlases: HashSet::new(),
             scheduler: None,
             generation: 1,
             failed_render_keys: HashSet::new(),
@@ -468,6 +473,9 @@ impl PdfEditorApp {
                 self.prewarmed_clean_surface = None;
                 self.ocr_completed_pages.clear();
                 self.ocr_inflight_pages.clear();
+                self.cached_page_glyph_atlas = None;
+                self.requested_page_atlases.clear();
+                self.failed_page_atlases.clear();
                 self.failed_render_keys.clear();
                 self.generation += 1;
                 self.editor_interaction_token = self.editor_interaction_token.wrapping_add(1);
@@ -758,6 +766,10 @@ impl PdfEditorApp {
                 }
                 JobKind::PageOcr => {
                     self.ocr_inflight_pages.remove(&k.page_index);
+                }
+                JobKind::PageGlyphAtlas { atlas_gen } => {
+                    self.requested_page_atlases
+                        .remove(&(k.doc_id, k.page_index, atlas_gen));
                 }
                 _ => {}
             }
@@ -1095,6 +1107,7 @@ impl PdfEditorApp {
                     request_gen,
                     expected_revision,
                     expected_block_version,
+                    expected_editor_mutation,
                     block_id,
                     expected_plain_text,
                     result,
@@ -1110,6 +1123,7 @@ impl PdfEditorApp {
                                 b.version == expected_block_version
                                     && b.current.plain_text() == expected_plain_text
                             })
+                            && self.editor.mutation_counter == expected_editor_mutation
                             && (self.editor.active_block != Some(block_id)
                                 || (!self.editor.has_uncommitted_mutation(s)
                                     && self.editor.draft_plain_text() == expected_plain_text))
@@ -1131,8 +1145,7 @@ impl PdfEditorApp {
                                 sess.commit_block_synthesized_patch(block_id, Some(patch.clone()));
                             }
                             if self.editor.active_block == Some(block_id) {
-                                self.editor.draft_synthesized_patch = Some(patch);
-                                self.editor.invalidate_preview_texture();
+                                self.editor.apply_incoming_synthesized_patch(patch);
                             }
                             self.on_revision_changed();
                             self.status_banner = Some(format!(
@@ -1140,7 +1153,7 @@ impl PdfEditorApp {
                             ));
                         }
                         Err(err) => {
-                            if same_doc && request_gen == self.ai_synth_generation {
+                            if is_current {
                                 self.status_banner = Some(format!("⚠ AI 字体复现失败：{err}"));
                             }
                         }
@@ -1435,10 +1448,44 @@ impl PdfEditorApp {
                         }
                     }
                 }
+                (
+                    JobKind::PageGlyphAtlas { atlas_gen },
+                    WorkerResultPayload::PageGlyphAtlas {
+                        atlas_gen: got_gen,
+                        atlas,
+                    },
+                ) => {
+                    self.requested_page_atlases
+                        .remove(&(job.key.doc_id, job.key.page_index, atlas_gen));
+                    if atlas_gen == got_gen
+                        && self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.doc_id == job.key.doc_id)
+                    {
+                        self.cached_page_glyph_atlas =
+                            Some(((job.key.doc_id, job.key.page_index, atlas_gen), atlas));
+                        if self.editor.is_active() && self.editor.page_index == job.key.page_index {
+                            self.editor.invalidate_preview_texture();
+                        }
+                    }
+                }
                 (JobKind::RegionOcr { .. }, WorkerResultPayload::RegionOcrFailed(reason)) => {
                     self.status_banner = Some(format!("⚠ {reason}"));
                 }
                 (_, WorkerResultPayload::Error(e)) => {
+                    if let JobKind::PageGlyphAtlas { atlas_gen } = job.key.kind {
+                        self.requested_page_atlases.remove(&(
+                            job.key.doc_id,
+                            job.key.page_index,
+                            atlas_gen,
+                        ));
+                        self.failed_page_atlases.insert((
+                            job.key.doc_id,
+                            job.key.page_index,
+                            atlas_gen,
+                        ));
+                    }
                     self.failed_render_keys.insert(job.key);
                     self.clear_job_tracking_keys(std::iter::once(job.key));
                     self.status_banner = Some(format!("后台任务提示：{e}"));
@@ -1664,6 +1711,7 @@ impl PdfEditorApp {
             return;
         };
         let expected_revision = sess_snapshot.current_revision();
+        let expected_editor_mutation = self.editor.mutation_counter;
         self.ai_synth_generation = self.ai_synth_generation.wrapping_add(1);
         let request_gen = self.ai_synth_generation;
         let doc_id = sess_snapshot.doc_id;
@@ -1705,6 +1753,7 @@ impl PdfEditorApp {
                 request_gen,
                 expected_revision,
                 expected_block_version,
+                expected_editor_mutation,
                 block_id,
                 expected_plain_text: target_text,
                 result: res,
@@ -3120,6 +3169,39 @@ impl PdfEditorApp {
                         }
                     }
 
+                    if self.editor.is_active()
+                        && self.editor.engine == BlockEngineKind::ScannedImage
+                        && self.editor.draft_scan_params.prefer_same_page_glyphs
+                        && self.editor.page_index == self.current_page
+                        && self.scheduler.is_some()
+                    {
+                        if let Some(sess) = self.session.clone() {
+                            let atlas_gen = sess.ocr_atlas_generation();
+                            let cache_key = (sess.doc_id, self.current_page, atlas_gen);
+                            let hit = self
+                                .cached_page_glyph_atlas
+                                .as_ref()
+                                .is_some_and(|(k, _)| *k == cache_key);
+                            if !hit
+                                && !self.failed_page_atlases.contains(&cache_key)
+                                && self.requested_page_atlases.insert(cache_key)
+                            {
+                                let job_key = JobKey {
+                                    doc_id: sess.doc_id,
+                                    revision: sess.current_revision(),
+                                    page_index: self.current_page,
+                                    generation: self.generation,
+                                    kind: JobKind::PageGlyphAtlas { atlas_gen },
+                                };
+                                self.enqueue_scheduled_job(ScheduledJob {
+                                    priority: JobPriority::P0ActiveEditCleanSurface,
+                                    key: job_key,
+                                    request: WorkerRequest::PageGlyphAtlas { session: sess, atlas_gen },
+                                });
+                            }
+                        }
+                    }
+
                     let exact_base = self
                         .page_textures
                         .get(&(self.current_page, rev, target_dpi))
@@ -3151,47 +3233,14 @@ impl PdfEditorApp {
                         })
                         .map(|(id, t)| (id.block_id, t));
 
-                    if self.editor.is_active()
-                        && self.editor.engine == BlockEngineKind::ScannedImage
-                        && self.editor.draft_scan_params.prefer_same_page_glyphs
-                        && self.editor.page_index == self.current_page
-                    {
-                        if let Some(sess) = &self.session {
-                            let all_blks = sess.blocks_on_page(self.current_page);
-                            let cache_key = (sess.doc_id, self.current_page, all_blks.len());
-                            let hit = self
-                                .cached_page_glyph_atlas
-                                .as_ref()
-                                .is_some_and(|(k, _)| *k == cache_key);
-                            if !hit {
-                                let (pw_pt, ph_pt) =
-                                    ViewportState::display_dimensions_pt(box_spec);
-                                if let Ok(bmp) =
-                                    pdf_core::rendering::PageRenderer::render_full_page_pdf_bytes(
-                                        &sess.source_bytes,
-                                        self.current_page,
-                                        200.0,
-                                    )
-                                {
-                                    let rgb = bmp.to_rgb_image();
-                                    let atlas = pdf_core::scan::PageGlyphAtlas::extract_from_page(
-                                        &rgb,
-                                        pw_pt,
-                                        ph_pt,
-                                        &all_blks,
-                                    );
-                                    self.cached_page_glyph_atlas = Some((cache_key, atlas));
-                                }
-                            }
-                        }
-                    }
-
                     let input_blocked = self.has_blocking_modal();
                     let ai_badge = self.prefs.ai_font_provider.kind.short_badge();
                     let ai_inflight = self.inflight_ai_synth.load(Ordering::SeqCst) > 0;
                     let page_atlas_ref = self.cached_page_glyph_atlas.as_ref().and_then(|(k, a)| {
-                        let cur_doc = self.session.as_ref().map(|s| s.doc_id);
-                        (Some(k.0) == cur_doc && k.1 == self.current_page).then_some(a)
+                        let expected_key = self.session.as_ref().map(|s| {
+                            (s.doc_id, self.current_page, s.ocr_atlas_generation())
+                        });
+                        (Some(*k) == expected_key).then_some(a)
                     });
                     let canvas_events = {
                         let sess_mut = self.session.as_mut().unwrap();
@@ -4419,6 +4468,7 @@ mod tests {
             request_gen: app.ai_synth_generation,
             expected_revision: cur_rev_for_stale,
             expected_block_version: cur_ver_for_stale,
+            expected_editor_mutation: 0,
             block_id: native_bid,
             expected_plain_text: "旧版已被覆盖的文本".into(),
             result: Ok(SynthesizedScanPatch {
@@ -4561,6 +4611,7 @@ mod tests {
             .block(scan_bid)
             .unwrap()
             .version;
+        let pre_undo_mut = app.editor.mutation_counter;
         app.perform_undo();
         assert!(app.session.as_ref().unwrap().can_redo());
 
@@ -4569,6 +4620,7 @@ mod tests {
             request_gen: pre_undo_gen,
             expected_revision: pre_undo_rev,
             expected_block_version: pre_undo_ver,
+            expected_editor_mutation: pre_undo_mut,
             block_id: scan_bid,
             expected_plain_text: "NV-2024-8891".into(),
             result: Ok(sample_patch),
@@ -4587,6 +4639,146 @@ mod tests {
                 .synthesized_patch
                 .is_none(),
             "M1 regression: stale AI synthesis completion attached patch to undone revision!"
+        );
+
+        // 6. R2-M3: Draft-level A -> B -> Ctrl+Z (back to A, zero document revision change!) MUST
+        // reject an obsolete in-flight AI completion dispatched before the draft edits!
+        let sample_patch_r2 = SynthesizedScanPatch {
+            for_plain_text: "NV-2024-8891".into(),
+            width: 24,
+            height: 10,
+            rgba_pixels: Arc::from(vec![210u8; 24 * 10 * 4].into_boxed_slice()),
+            provider_label: "LocalAI".into(),
+        };
+        let pre_draft_gen = app.ai_synth_generation;
+        let pre_draft_rev = app.session.as_ref().unwrap().current_revision();
+        let pre_draft_ver = app
+            .session
+            .as_ref()
+            .unwrap()
+            .block(scan_bid)
+            .unwrap()
+            .version;
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), scan_bid, &mut app.catalog);
+        let pre_draft_mut = app.editor.mutation_counter;
+        app.editor
+            .handle_text_insert("X", 10.0, &mut app.catalog);
+        assert_ne!(app.editor.draft_plain_text(), "NV-2024-8891");
+        app.perform_undo(); // Draft-level undo restores "NV-2024-8891" without changing document revision!
+        assert_eq!(app.editor.draft_plain_text(), "NV-2024-8891");
+
+        let _ = app.ai_tx.send(AsyncAiSynthMessage::Completed {
+            doc_id: scan_doc_id,
+            request_gen: pre_draft_gen,
+            expected_revision: pre_draft_rev,
+            expected_block_version: pre_draft_ver,
+            expected_editor_mutation: pre_draft_mut,
+            block_id: scan_bid,
+            expected_plain_text: "NV-2024-8891".into(),
+            result: Ok(sample_patch_r2.clone()),
+        });
+        app.poll_worker_results(&ctx);
+        assert!(
+            app.editor.draft_synthesized_patch.is_none()
+                && app
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .block(scan_bid)
+                    .unwrap()
+                    .synthesized_patch
+                    .is_none(),
+            "R2-M3 regression: draft A -> B -> Undo -> A accepted an obsolete in-flight AI completion!"
+        );
+
+        // Also verify R2-M3 valid completion while an unchanged editor IS reopened:
+        // incoming patch MUST record a draft undo checkpoint so Ctrl+Z inside the editor undoes it!
+        app.editor.cancel_draft();
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), scan_bid, &mut app.catalog);
+        let valid_mut = app.editor.mutation_counter;
+        let _ = app.ai_tx.send(AsyncAiSynthMessage::Completed {
+            doc_id: scan_doc_id,
+            request_gen: app.ai_synth_generation,
+            expected_revision: app.session.as_ref().unwrap().current_revision(),
+            expected_block_version: app
+                .session
+                .as_ref()
+                .unwrap()
+                .block(scan_bid)
+                .unwrap()
+                .version,
+            expected_editor_mutation: valid_mut,
+            block_id: scan_bid,
+            expected_plain_text: "NV-2024-8891".into(),
+            result: Ok(sample_patch_r2),
+        });
+        app.poll_worker_results(&ctx);
+        assert!(app.editor.active_draft_synthesized_patch().is_some());
+        app.perform_undo();
+        assert!(
+            app.editor.active_draft_synthesized_patch().is_none(),
+            "R2-M3 regression: Ctrl+Z inside reopened active editor did not undo incoming AI patch!"
+        );
+
+        // 7. R2-M4 & R2-M5: Enabling `prefer_same_page_glyphs` MUST NOT perform synchronous full-page PDF rendering on the UI thread,
+        // and advancing `PageGlyphAtlas.generation` MUST invalidate `ParagraphEditor` texture cache!
+        let mut reuse_params = app.editor.draft_scan_params;
+        reuse_params.prefer_same_page_glyphs = true;
+        app.editor.apply_toolbar_action(
+            crate::floating_toolbar::ToolbarAction::UpdateScanParams(reuse_params),
+            app.session.as_mut().unwrap(),
+            &mut app.catalog,
+        );
+        // Trigger provisional backdrop + live glyph rendering so `preview_tex` is populated
+        app.editor
+            .handle_text_insert("0", 12.0, &mut app.catalog);
+        app.cached_page_glyph_atlas = None;
+        let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        assert!(
+            app.cached_page_glyph_atlas.is_none(),
+            "R2-M5 regression: render_workspace_ui synchronously rendered full PDF page on the UI thread!"
+        );
+        let hash_before_atlas = app
+            .editor
+            .current_preview_texture_hash()
+            .expect("Expected live preview texture hash");
+
+        // Install atlas generation 1 matching current `ocr_atlas_generation()`
+        let cur_atlas_gen = app.session.as_ref().unwrap().ocr_atlas_generation();
+        let mut atlas_g1 = pdf_core::scan::PageGlyphAtlas::default();
+        atlas_g1.generation = cur_atlas_gen;
+        app.cached_page_glyph_atlas = Some(((scan_doc_id, 0, cur_atlas_gen), atlas_g1));
+        let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        let hash_gen1 = app.editor.current_preview_texture_hash().unwrap();
+        assert_ne!(
+            hash_gen1, hash_before_atlas,
+            "R2-M4 regression: installing atlas generation 1 did not change paragraph texture hash!"
+        );
+
+        // Simulate new OCR blocks arriving (bumping `ocr_atlas_generation()`) and installing updated atlas generation 2
+        // while keeping `ParagraphEditor` layout completely untouched!
+        app.session
+            .as_mut()
+            .unwrap()
+            .populate_detected_scan_blocks(0, Vec::new(), app.editor.active_block);
+        let next_atlas_gen = app.session.as_ref().unwrap().ocr_atlas_generation();
+        assert!(next_atlas_gen > cur_atlas_gen);
+        let mut atlas_g2 = pdf_core::scan::PageGlyphAtlas::default();
+        atlas_g2.generation = next_atlas_gen;
+        app.cached_page_glyph_atlas = Some(((scan_doc_id, 0, next_atlas_gen), atlas_g2));
+        let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        let hash_gen2 = app.editor.current_preview_texture_hash().unwrap();
+        assert_ne!(
+            hash_gen2, hash_gen1,
+            "R2-M4 regression: advancing PageGlyphAtlas generation did not invalidate paragraph preview texture!"
         );
     }
 }

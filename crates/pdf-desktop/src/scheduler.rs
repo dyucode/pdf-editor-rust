@@ -40,6 +40,7 @@ pub enum JobKind {
     ThumbnailRender { dpi_milli: u32 },
     TileRender { coord: TileCoord },
     PageOcr,
+    PageGlyphAtlas { atlas_gen: u64 },
     RegionOcr {
         region_hash: u64,
         session_token: u64,
@@ -75,6 +76,10 @@ pub enum WorkerRequest {
     PageOcr {
         session: DocumentSession,
     },
+    PageGlyphAtlas {
+        session: DocumentSession,
+        atlas_gen: u64,
+    },
     RegionOcr {
         session: DocumentSession,
         region_page_rect: RectPt,
@@ -93,6 +98,10 @@ pub enum WorkerResultPayload {
     Bitmap(RgbaBitmap),
     OcrBlocks(Vec<EditableBlock>),
     OcrUnavailable(String),
+    PageGlyphAtlas {
+        atlas_gen: u64,
+        atlas: pdf_core::scan::PageGlyphAtlas,
+    },
     RegionErase {
         block: EditableBlock,
     },
@@ -117,6 +126,9 @@ pub struct ActiveViewIdentity {
 }
 
 pub fn is_job_result_fresh(key: &JobKey, active: &ActiveViewIdentity) -> bool {
+    if matches!(key.kind, JobKind::PageGlyphAtlas { .. }) {
+        return key.doc_id == active.doc_id && key.generation >= active.min_generation;
+    }
     key.doc_id == active.doc_id
         && key.revision == active.revision
         && key.generation >= active.min_generation
@@ -480,6 +492,21 @@ fn execute_job(
             }) {
                 Ok(bmp) => WorkerResultPayload::Bitmap(bmp),
                 Err(e) => WorkerResultPayload::Error(e.to_string()),
+            }
+        }
+        WorkerRequest::PageGlyphAtlas { session, atlas_gen } => {
+            let atlas_blocks = session.atlas_source_blocks(key.page_index);
+            match pdf_core::scan::extract_canonical_page_glyph_atlas_from_pdf(
+                &session.source_bytes,
+                key.page_index,
+                &atlas_blocks,
+                *atlas_gen,
+            ) {
+                Ok(atlas) => WorkerResultPayload::PageGlyphAtlas {
+                    atlas_gen: *atlas_gen,
+                    atlas,
+                },
+                Err(e) => WorkerResultPayload::Error(format!("提取同页真字图集失败: {e}")),
             }
         }
         WorkerRequest::PageOcr { session } => {

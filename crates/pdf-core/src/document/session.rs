@@ -16,6 +16,7 @@ pub struct DocumentSession {
     pub source_bytes: Arc<[u8]>,
     history: RevisionHistory,
     baseline_scan_params: BTreeMap<BlockId, ScanRepairParams>,
+    frozen_atlas_cutoffs: BTreeMap<(RevisionId, u32), u64>,
     ocr_atlas_generation: u64,
     next_revision_num: u64,
     next_block_num: u64,
@@ -43,16 +44,65 @@ impl DocumentSession {
             revision: RevisionId(0),
             blocks: map,
         };
-        Self {
+        let mut out = Self {
             doc_id,
             source_bytes: Arc::from(source_bytes.into_boxed_slice()),
             history: RevisionHistory::new(initial),
             baseline_scan_params,
+            frozen_atlas_cutoffs: BTreeMap::new(),
             ocr_atlas_generation: 1,
             next_revision_num: 1,
             next_block_num: max_block + 1,
             next_z_order: max_z + 1,
             saved_revision: RevisionId(0),
+        };
+        let init_blocks = out.history.current().blocks.clone();
+        out.record_frozen_atlas_cutoff_if_needed(RevisionId(0), &init_blocks);
+        out
+    }
+
+    fn live_max_scan_block_id(&self, page_index: u32) -> u64 {
+        self.history
+            .current()
+            .blocks
+            .values()
+            .filter(|b| {
+                b.source.page_index() == page_index
+                    && matches!(b.source, SourceAnchor::ScanRegion { .. })
+            })
+            .map(|b| b.id.0)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn record_frozen_atlas_cutoff_if_needed(
+        &mut self,
+        rev: RevisionId,
+        blocks: &BTreeMap<BlockId, EditableBlock>,
+    ) {
+        let mut pages_needing_freeze = Vec::new();
+        for b in blocks.values() {
+            if b.dirty
+                && b.scan_params.prefer_same_page_glyphs
+                && b.active_synthesized_patch().is_none()
+            {
+                let p = b.source.page_index();
+                if !pages_needing_freeze.contains(&p) {
+                    pages_needing_freeze.push(p);
+                }
+            }
+        }
+        for p in pages_needing_freeze {
+            let max_id = blocks
+                .values()
+                .filter(|b| {
+                    b.source.page_index() == p
+                        && matches!(b.source, SourceAnchor::ScanRegion { .. })
+                })
+                .map(|b| b.id.0)
+                .max()
+                .unwrap_or(0);
+            self.frozen_atlas_cutoffs.insert((rev, p), max_id);
         }
     }
 
@@ -60,9 +110,7 @@ impl DocumentSession {
         self.ocr_atlas_generation
     }
 
-    /// Returns all OCR/ScanRegion blocks on `page_index` (including blocks later edited or deleted in
-    /// `current`), sorted deterministically by `BlockId`, so canonical `PageGlyphAtlas` extraction
-    /// shares an identical eligible source set between live preview and PDF export (fixes R2-M4 & R2-M6).
+    /// Returns all live OCR/ScanRegion blocks on `page_index` for active interactive editing.
     pub fn atlas_source_blocks(&self, page_index: u32) -> Vec<&EditableBlock> {
         let mut out: Vec<&EditableBlock> = self
             .history
@@ -72,6 +120,31 @@ impl DocumentSession {
             .filter(|b| {
                 b.source.page_index() == page_index
                     && matches!(b.source, SourceAnchor::ScanRegion { .. })
+            })
+            .collect();
+        out.sort_by_key(|b| b.id);
+        out
+    }
+
+    /// Returns the deterministic, frozen OCR/ScanRegion source set for committed revision `rev`
+    /// so subsequent background or manual OCR discovery never alters the materialized pixels of an
+    /// already-committed or already-saved revision (fixes R3-M2).
+    pub fn atlas_source_blocks_at_revision(
+        &self,
+        rev: RevisionId,
+        page_index: u32,
+    ) -> Vec<&EditableBlock> {
+        let Some(snap) = self.history.snapshot(rev) else {
+            return Vec::new();
+        };
+        let cutoff = self.frozen_atlas_cutoffs.get(&(rev, page_index)).copied();
+        let mut out: Vec<&EditableBlock> = snap
+            .blocks
+            .values()
+            .filter(|b| {
+                b.source.page_index() == page_index
+                    && matches!(b.source, SourceAnchor::ScanRegion { .. })
+                    && cutoff.map_or(true, |max_id| b.id.0 <= max_id)
             })
             .collect();
         out.sort_by_key(|b| b.id);
@@ -202,10 +275,18 @@ impl DocumentSession {
             self.baseline_scan_params.insert(blk.id, blk.scan_params);
             assigned.push(blk);
         }
+        let max_frozen_id = self
+            .frozen_atlas_cutoffs
+            .iter()
+            .filter(|((_, p), _)| *p == page_index)
+            .map(|(_, &cut)| cut)
+            .max()
+            .unwrap_or(0);
         self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
         self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.retain(|_, existing| {
-                let is_replaceable_pure_ocr = existing.source.page_index() == page_index
+                let is_replaceable_pure_ocr = existing.id.0 > max_frozen_id
+                    && existing.source.page_index() == page_index
                     && existing.engine == BlockEngineKind::ScannedImage
                     && !existing.dirty
                     && Some(existing.id) != protected_block
@@ -260,10 +341,19 @@ impl DocumentSession {
                 .filter(|p| p.for_plain_text == new_plain)
         };
 
+        let page_idx = existing.source.page_index();
+        let atlas_sources_expanded = resolved_scan.prefer_same_page_glyphs
+            && next_patch.is_none()
+            && self
+                .frozen_atlas_cutoffs
+                .get(&(self.current_revision(), page_idx))
+                .is_some_and(|&cut| self.live_max_scan_block_id(page_idx) > cut);
+
         if existing.current == new_content
             && existing.geometry == new_geometry
             && existing.scan_params == resolved_scan
             && existing.synthesized_patch == next_patch
+            && !atlas_sources_expanded
         {
             return None;
         }
@@ -282,6 +372,7 @@ impl DocumentSession {
 
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
+        self.record_frozen_atlas_cutoff_if_needed(rev, &next_blocks);
         self.history.push(RevisionSnapshot {
             revision: rev,
             blocks: next_blocks,
@@ -315,6 +406,7 @@ impl DocumentSession {
 
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
+        self.record_frozen_atlas_cutoff_if_needed(rev, &next_blocks);
         self.history.push(RevisionSnapshot {
             revision: rev,
             blocks: next_blocks,
@@ -375,6 +467,7 @@ impl DocumentSession {
         self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
+        self.record_frozen_atlas_cutoff_if_needed(rev, &next_blocks);
         self.history.push(RevisionSnapshot {
             revision: rev,
             blocks: next_blocks,

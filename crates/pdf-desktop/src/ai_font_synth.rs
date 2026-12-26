@@ -150,6 +150,7 @@ struct CloudCanvasFraming {
     placed_w: u32,
     placed_h: u32,
     openai_size: &'static str,
+    gemini_aspect_ratio: &'static str,
 }
 
 /// Pads narrow horizontal (`> 1.85:1`) or tall vertical (`< 1:1.85`) clean paper strips onto a
@@ -171,10 +172,10 @@ fn prepare_cloud_framed_background(
         .map_err(|e| format!("解析待填充干净底纹 PNG 失败: {e}"))?
         .to_rgba8();
 
-    let (ratio_num, ratio_den, openai_size) = if tw >= th {
-        (3u32, 2u32, "1536x1024")
+    let (ratio_num, ratio_den, openai_size, gemini_aspect_ratio) = if tw >= th {
+        (3u32, 2u32, "1536x1024", "3:2")
     } else {
-        (2u32, 3u32, "1024x1536")
+        (2u32, 3u32, "1024x1536", "2:3")
     };
     let max_canvas_w = if ratio_num == 3 { 1536u32 } else { 1024u32 };
     let max_canvas_h = if ratio_num == 3 { 1024u32 } else { 1536u32 };
@@ -234,6 +235,7 @@ fn prepare_cloud_framed_background(
             placed_w,
             placed_h,
             openai_size,
+            gemini_aspect_ratio,
         }),
     ))
 }
@@ -487,8 +489,9 @@ fn decode_and_normalize_response_image_with_framing(
         return Err(format!("{provider_label} 返回的图像尺寸过小 ({src_w}x{src_h})"));
     }
 
-    // R2-M2: If we sent a padded 3:2 / 2:3 cloud framing canvas and the provider returned a canvas
-    // matching that framing aspect ratio, extract the exact centered paper strip before resizing!
+    // R2-M2 & R3-M1: When we sent a padded 3:2 / 2:3 studio-matte framing canvas, treat framed
+    // decoding as a strict protocol — require the returned canvas to match the framing aspect
+    // (within rounding tolerance 1.12x) and extract the inner strip; NEVER fall through uncropped!
     if let Some(fr) = framing {
         let raw_aspect = src_w as f64 / src_h as f64;
         let canvas_aspect = fr.canvas_w as f64 / fr.canvas_h.max(1) as f64;
@@ -497,23 +500,27 @@ fn decode_and_normalize_response_image_with_framing(
         } else {
             canvas_aspect / raw_aspect.max(1e-4)
         };
-        if canvas_ratio <= 1.35 {
-            let nx = fr.pad_x as f64 / fr.canvas_w.max(1) as f64;
-            let ny = fr.pad_y as f64 / fr.canvas_h.max(1) as f64;
-            let nw = fr.placed_w as f64 / fr.canvas_w.max(1) as f64;
-            let nh = fr.placed_h as f64 / fr.canvas_h.max(1) as f64;
-            let cx = ((nx * src_w as f64).round() as u32).min(src_w.saturating_sub(2));
-            let cy = ((ny * src_h as f64).round() as u32).min(src_h.saturating_sub(2));
-            let cw = ((nw * src_w as f64).round() as u32)
-                .max(2)
-                .min(src_w.saturating_sub(cx));
-            let ch = ((nh * src_h as f64).round() as u32)
-                .max(2)
-                .min(src_h.saturating_sub(cy));
-            dyn_img = dyn_img.crop_imm(cx, cy, cw, ch);
-            src_w = dyn_img.width();
-            src_h = dyn_img.height();
+        if canvas_ratio > 1.12 {
+            return Err(format!(
+                "{provider_label} 返回画布比例 ({src_w}x{src_h}) 与请求的 {} 适配画布不符，已拒绝带衬垫灰边贴图",
+                fr.gemini_aspect_ratio
+            ));
         }
+        let nx = fr.pad_x as f64 / fr.canvas_w.max(1) as f64;
+        let ny = fr.pad_y as f64 / fr.canvas_h.max(1) as f64;
+        let nw = fr.placed_w as f64 / fr.canvas_w.max(1) as f64;
+        let nh = fr.placed_h as f64 / fr.canvas_h.max(1) as f64;
+        let cx = ((nx * src_w as f64).round() as u32).min(src_w.saturating_sub(2));
+        let cy = ((ny * src_h as f64).round() as u32).min(src_h.saturating_sub(2));
+        let cw = ((nw * src_w as f64).round() as u32)
+            .max(2)
+            .min(src_w.saturating_sub(cx));
+        let ch = ((nh * src_h as f64).round() as u32)
+            .max(2)
+            .min(src_h.saturating_sub(cy));
+        dyn_img = dyn_img.crop_imm(cx, cy, cw, ch);
+        src_w = dyn_img.width();
+        src_h = dyn_img.height();
     }
 
     let tw = target_w.clamp(4, MAX_DECODED_IMAGE_SIDE);
@@ -788,6 +795,18 @@ impl FontSynthesisProvider for GeminiFontProvider {
         let bg_b64 = base64::engine::general_purpose::STANDARD.encode(&framed_bg_png);
         let prompt = build_style_transfer_prompt_with_framing(req, framing.as_ref());
 
+        let resp_fmt = if let Some(fr) = &framing {
+            serde_json::json!({
+                "type": "image",
+                "mime_type": "image/png",
+                "aspect_ratio": fr.gemini_aspect_ratio
+            })
+        } else {
+            serde_json::json!({
+                "type": "image",
+                "mime_type": "image/png"
+            })
+        };
         let body = serde_json::json!({
             "model": model,
             "input": [
@@ -795,10 +814,7 @@ impl FontSynthesisProvider for GeminiFontProvider {
                 { "type": "image", "mime_type": "image/png", "data": ref_b64 },
                 { "type": "image", "mime_type": "image/png", "data": bg_b64 }
             ],
-            "response_format": {
-                "type": "image",
-                "mime_type": "image/png"
-            }
+            "response_format": resp_fmt
         });
 
         let agent = build_agent(self.cfg.timeout_secs)?;
@@ -1025,8 +1041,10 @@ mod tests {
     #[test]
     fn test_local_http_openai_and_gemini_providers_roundtrip_over_loopback() {
         let png_in = make_sample_png(24, 12, [245, 244, 240, 255]);
-        let png_out = make_sample_png(40, 16, [20, 65, 200, 255]);
-        let out_b64 = base64::engine::general_purpose::STANDARD.encode(&png_out);
+        let png_local_out = make_sample_png(40, 16, [20, 65, 200, 255]);
+        let local_out_b64 = base64::engine::general_purpose::STANDARD.encode(&png_local_out);
+        let png_cloud_out = make_sample_png(96, 64, [20, 65, 200, 255]);
+        let cloud_out_b64 = base64::engine::general_purpose::STANDARD.encode(&png_cloud_out);
 
         let sample_req = FontSynthesisRequest {
             reference_crop_png: png_in.clone(),
@@ -1037,9 +1055,9 @@ mod tests {
             target_height_px: 20,
         };
 
-        // 1. LocalHttp provider
+        // 1. LocalHttp provider (direct unframed dimensions)
         let (local_url, local_srv) =
-            spawn_one_shot_http_server(format!(r#"{{"image_base64":"{out_b64}"}}"#));
+            spawn_one_shot_http_server(format!(r#"{{"image_base64":"{local_out_b64}"}}"#));
         let local_cfg = AiFontProviderConfig {
             kind: AiFontProviderKind::LocalHttp,
             endpoint_url: format!("{local_url}/v1/synthesize-font"),
@@ -1055,14 +1073,14 @@ mod tests {
         assert_eq!(local_res.rgba_width, 48);
         assert_eq!(local_res.rgba_height, 20);
 
-        // 2. OpenAiCompatible provider
+        // 2. OpenAiCompatible provider (3:2 framed request & response)
         let (oai_url, oai_srv) =
-            spawn_one_shot_http_server(format!(r#"{{"data":[{{"b64_json":"{out_b64}"}}]}}"#));
+            spawn_one_shot_http_server(format!(r#"{{"data":[{{"b64_json":"{cloud_out_b64}"}}]}}"#));
         let oai_cfg = AiFontProviderConfig {
             kind: AiFontProviderKind::OpenAiCompatible,
             endpoint_url: format!("{oai_url}/v1"),
             api_key: "sk-test-openai-key".into(),
-            model_name: "gpt-image-1".into(),
+            model_name: DEFAULT_OPENAI_IMAGE_EDIT_MODEL.into(),
             timeout_secs: 10,
             persist_api_key: false,
             allow_lan_local_http: false,
@@ -1072,9 +1090,9 @@ mod tests {
         assert!(captured_oai.to_ascii_lowercase().contains("authorization: bearer sk-test-openai-key"));
         assert_eq!(oai_res.rgba_width, 48);
 
-        // 3. GeminiApi Interactions v1beta provider
+        // 3. GeminiApi Interactions v1beta provider (3:2 framed request & response)
         let (gem_url, gem_srv) = spawn_one_shot_http_server(format!(
-            r#"{{"steps":[{{"type":"model_output","content":[{{"type":"image","mime_type":"image/png","data":"{out_b64}"}}]}}]}}"#
+            r#"{{"steps":[{{"type":"model_output","content":[{{"type":"image","mime_type":"image/png","data":"{cloud_out_b64}"}}]}}]}}"#
         ));
         let gem_cfg = AiFontProviderConfig {
             kind: AiFontProviderKind::GeminiApi,
@@ -1359,5 +1377,97 @@ mod tests {
             dim_err.contains("超出尺寸限制或无法解析"),
             "R2-N3: expected image dimension limit error, got: {dim_err}"
         );
+    }
+
+    #[test]
+    fn test_codex_r3_framed_square_rejection_gemini_aspect_ratio_and_zero_matte_leak() {
+        // 1. R3-M1: Target 200x100 (2:1 > 1.85 -> triggers 3:2 padded matte canvas).
+        // If cloud provider unexpectedly returns a 1:1 square (512x512), it MUST be rejected
+        // rather than skipping unpadding and stretching the gray matte into 200x100!
+        let bg_2to1 = make_sample_png(200, 100, [246, 245, 240, 255]);
+        let ref_2to1 = make_sample_png(120, 60, [246, 245, 240, 255]);
+        let req_2to1 = FontSynthesisRequest {
+            reference_crop_png: ref_2to1,
+            clean_background_png: bg_2to1,
+            source_text: "NV-2024".into(),
+            target_text: "NV-2026".into(),
+            target_width_px: 200,
+            target_height_px: 100,
+        };
+        let unexpected_sq_png = make_sample_png(512, 512, [214, 218, 224, 255]);
+        let unexpected_sq_b64 = base64::engine::general_purpose::STANDARD.encode(&unexpected_sq_png);
+        let (sq_url, sq_srv) = spawn_one_shot_http_server(format!(
+            r#"{{"steps":[{{"type":"model_output","content":[{{"type":"image","mime_type":"image/png","data":"{unexpected_sq_b64}"}}]}}]}}"#
+        ));
+        let gem_sq_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::GeminiApi,
+            endpoint_url: sq_url,
+            api_key: "AIza-test-r3-m1".into(),
+            model_name: DEFAULT_GEMINI_IMAGE_EDIT_MODEL.into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        let sq_res = synthesize_with_config(&gem_sq_cfg, &req_2to1);
+        let captured_gem_req = sq_srv.join().unwrap();
+        assert!(
+            captured_gem_req.contains(r#""aspect_ratio":"3:2""#),
+            "R3-M1: Gemini framed request must specify response_format.aspect_ratio = \"3:2\", got: {captured_gem_req}"
+        );
+        assert!(
+            sq_res.is_err(),
+            "R3-M1 regression: unexpected 1:1 square response for framed 200x100 target bypassed unpadding and leaked gray matte!"
+        );
+
+        // 2. Verify both horizontal (3:2) and vertical (2:3) framed Gemini requests strip 100% of gray matte `[214, 218, 224]`!
+        let bg_vert = make_sample_png(24, 300, [250, 248, 240, 255]);
+        let req_vert = FontSynthesisRequest {
+            reference_crop_png: bg_vert.clone(),
+            clean_background_png: bg_vert,
+            source_text: "竖排壹贰".into(),
+            target_text: "竖排叁肆".into(),
+            target_width_px: 24,
+            target_height_px: 300,
+        };
+        let (_, Some(v_fr)) =
+            prepare_cloud_framed_background(&req_vert.clean_background_png, 24, 300).unwrap()
+        else {
+            panic!("Expected 2:3 vertical framing for 24x300 strip");
+        };
+        let mut vert_cloud =
+            RgbaImage::from_pixel(v_fr.canvas_w * 2, v_fr.canvas_h * 2, Rgba([214, 218, 224, 255]));
+        for y in (v_fr.pad_y * 2)..((v_fr.pad_y + v_fr.placed_h) * 2) {
+            for x in (v_fr.pad_x * 2)..((v_fr.pad_x + v_fr.placed_w) * 2) {
+                vert_cloud.put_pixel(x, y, Rgba([250, 248, 240, 255]));
+            }
+        }
+        let mut vert_buf = std::io::Cursor::new(Vec::new());
+        vert_cloud.write_to(&mut vert_buf, ImageFormat::Png).unwrap();
+        let vert_b64 = base64::engine::general_purpose::STANDARD.encode(vert_buf.into_inner());
+        let (v_url, v_srv) = spawn_one_shot_http_server(format!(
+            r#"{{"steps":[{{"type":"model_output","content":[{{"type":"image","mime_type":"image/png","data":"{vert_b64}"}}]}}]}}"#
+        ));
+        let gem_v_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::GeminiApi,
+            endpoint_url: v_url,
+            api_key: "AIza-test-r3-vert".into(),
+            model_name: DEFAULT_GEMINI_IMAGE_EDIT_MODEL.into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        let v_res = synthesize_with_config(&gem_v_cfg, &req_vert).unwrap();
+        let v_req_raw = v_srv.join().unwrap();
+        assert!(
+            v_req_raw.contains(r#""aspect_ratio":"2:3""#),
+            "R3-M1: vertical framed Gemini request must specify aspect_ratio = \"2:3\""
+        );
+        assert_eq!((v_res.rgba_width, v_res.rgba_height), (24, 300));
+        for px in v_res.rgba_pixels.chunks_exact(4) {
+            assert!(
+                px[0] >= 245 && px[1] >= 243,
+                "R3-M1: gray matte pixel {px:?} leaked into extracted vertical strip!"
+            );
+        }
     }
 }

@@ -529,5 +529,186 @@ mod tests {
             blue_px > 40,
             "Expected AI SynthesizedScanPatch blue ink pixels in materialized PDF, got {blue_px}"
         );
+
+        // 3. R3-M2: Committed/saved revisions using `prefer_same_page_glyphs` MUST freeze their
+        // eligible atlas source set so subsequent background/manual OCR discovery cannot silently
+        // alter the materialized pixels of an already-committed revision!
+        let mut page_rgb2 = RgbImage::from_pixel(600, 300, Rgb([246, 244, 239]));
+        let nine_spans = vec![RichSpan {
+            text: "9999".into(),
+            font_family: "Arial".into(),
+            font_size_pt: 20.0,
+            color: ColorRgba::rgb(15, 45, 195), // distinct blue '9' on scan!
+            bold: true,
+            italic: false,
+        }];
+        let nine_lay = shape_paragraph(
+            &mut catalog,
+            &nine_spans,
+            RectPt::new(0.0, 0.0, 120.0, 32.0),
+            1.2,
+            TextAlignment::Left,
+        );
+        let nine_rgba = rasterize_layout_to_rgba(&mut catalog, &nine_lay, 144.0, 0.0, 1);
+        for y in 0..nine_rgba.height() {
+            for x in 0..nine_rgba.width() {
+                let p = nine_rgba.get_pixel(x, y).0;
+                let a = p[3] as f32 / 255.0;
+                if a > 0.02 && x + 60 < 600 && y + 180 < 300 {
+                    let bg = page_rgb2.get_pixel(x + 60, y + 180).0;
+                    page_rgb2.put_pixel(
+                        x + 60,
+                        y + 180,
+                        Rgb([
+                            (bg[0] as f32 * (1.0 - a) + p[0] as f32 * a).round() as u8,
+                            (bg[1] as f32 * (1.0 - a) + p[1] as f32 * a).round() as u8,
+                            (bg[2] as f32 * (1.0 - a) + p[2] as f32 * a).round() as u8,
+                        ]),
+                    );
+                }
+            }
+        }
+        let mut doc2 = Document::with_version("1.7");
+        let pages_id2 = doc2.new_object_id();
+        let im_id2 = doc2.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 600, "Height" => 300,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            page_rgb2.as_raw().clone(),
+        ));
+        let res_id2 = doc2.add_object(dictionary! { "XObject" => dictionary! { "Im0" => im_id2 } });
+        let c_id2 = doc2.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("cm", vec![300.into(), 0.into(), 0.into(), 150.into(), 0.into(), 0.into()]),
+                    Operation::new("Do", vec![Object::Name(b"Im0".to_vec())]),
+                    Operation::new("Q", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let p_id2 = doc2.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id2,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 150.into()],
+            "Resources" => res_id2, "Contents" => c_id2,
+        });
+        doc2.objects.insert(
+            pages_id2,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p_id2.into()], "Count" => 1 }),
+        );
+        let cat_id2 = doc2.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id2 });
+        doc2.trailer.set("Root", cat_id2);
+        let mut pdf_bytes2 = Vec::new();
+        doc2.save_to(&mut pdf_bytes2).unwrap();
+
+        let edit_rect = RectPt::new(30.0, 20.0, 120.0, 48.0);
+        let edit_geom = ParagraphGeometry::from_page_rect(edit_rect);
+        let orig_txt_content = BlockContent::Text {
+            spans: vec![RichSpan {
+                text: "1111".into(),
+                font_family: "Arial".into(),
+                font_size_pt: 18.0,
+                color: ColorRgba::BLACK,
+                bold: false,
+                italic: false,
+            }],
+            line_height_factor: 1.2,
+            alignment: TextAlignment::Left,
+            auto_shrink: false,
+        };
+        let mut sess2 = DocumentSession::new(
+            DocumentId(903),
+            pdf_bytes2,
+            vec![EditableBlock {
+                id: BlockId(1),
+                engine: BlockEngineKind::ScannedImage,
+                capability: EditCapability::ScanEditable,
+                source: SourceAnchor::ScanRegion {
+                    page_index: 0,
+                    original_bounds: edit_rect,
+                    hidden_ocr_glyph_ids: vec![],
+                    ocr_confidence: 0.98,
+                },
+                original_content: orig_txt_content.clone(),
+                original_geometry: edit_geom,
+                current: orig_txt_content,
+                geometry: edit_geom,
+                scan_params: ScanRepairParams::default(),
+                synthesized_patch: None,
+                z_order: 1,
+                dirty: false,
+                version: 0,
+            }],
+        );
+        // Commit edit "99" with `prefer_same_page_glyphs = true` BEFORE '9' exists in OCR blocks!
+        let rev1 = sess2
+            .commit_block_edit(
+                BlockId(1),
+                BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: "99".into(),
+                        font_family: "Arial".into(),
+                        font_size_pt: 18.0,
+                        color: ColorRgba::BLACK,
+                        bold: false,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.2,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                },
+                edit_geom,
+                Some(ScanRepairParams {
+                    prefer_same_page_glyphs: true,
+                    scan_realism: 0.0,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        sess2.mark_saved(rev1);
+        let bytes_before_ocr = materialize_revision(&sess2, rev1, &mut catalog, None).unwrap();
+
+        // Now register a newly recognized OCR block containing blue "9999" WITHOUT creating a new revision!
+        let nine_rect = RectPt::new(28.0, 86.0, 95.0, 112.0);
+        sess2.register_unedited_scan_region_block(EditableBlock {
+            id: BlockId(0),
+            engine: BlockEngineKind::ScannedImage,
+            capability: EditCapability::ScanEditable,
+            source: SourceAnchor::ScanRegion {
+                page_index: 0,
+                original_bounds: nine_rect,
+                hidden_ocr_glyph_ids: vec![],
+                ocr_confidence: 0.99,
+            },
+            original_content: BlockContent::Text {
+                spans: nine_spans.clone(),
+                line_height_factor: 1.2,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            original_geometry: ParagraphGeometry::from_page_rect(nine_rect),
+            current: BlockContent::Text {
+                spans: nine_spans,
+                line_height_factor: 1.2,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geometry: ParagraphGeometry::from_page_rect(nine_rect),
+            scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
+            z_order: 2,
+            dirty: false,
+            version: 0,
+        });
+        let bytes_after_ocr = materialize_revision(&sess2, rev1, &mut catalog, None).unwrap();
+        assert_eq!(
+            bytes_before_ocr, bytes_after_ocr,
+            "R3-M2 regression: subsequent OCR registration silently altered materialized bytes of already-saved revision!"
+        );
     }
 }

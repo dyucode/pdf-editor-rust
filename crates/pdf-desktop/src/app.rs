@@ -1457,12 +1457,14 @@ impl PdfEditorApp {
                 ) => {
                     self.requested_page_atlases
                         .remove(&(job.key.doc_id, job.key.page_index, atlas_gen));
-                    if atlas_gen == got_gen
-                        && self
-                            .session
-                            .as_ref()
-                            .is_some_and(|s| s.doc_id == job.key.doc_id)
-                    {
+                    // R3-N1: Require returned atlas generation to match the session's CURRENT
+                    // `ocr_atlas_generation()` so a slow older worker never evicts a newer cached atlas!
+                    let is_latest_gen = atlas_gen == got_gen
+                        && atlas.generation == atlas_gen
+                        && self.session.as_ref().is_some_and(|s| {
+                            s.doc_id == job.key.doc_id && s.ocr_atlas_generation() == atlas_gen
+                        });
+                    if is_latest_gen {
                         self.cached_page_glyph_atlas =
                             Some(((job.key.doc_id, job.key.page_index, atlas_gen), atlas));
                         if self.editor.is_active() && self.editor.page_index == job.key.page_index {
@@ -3169,13 +3171,15 @@ impl PdfEditorApp {
                         }
                     }
 
+                    // R3-N2: Borrow `self.session.as_ref()` when checking cache keys & eligibility;
+                    // clone `DocumentSession` ONLY on cache miss when enqueuing a new background job!
                     if self.editor.is_active()
                         && self.editor.engine == BlockEngineKind::ScannedImage
                         && self.editor.draft_scan_params.prefer_same_page_glyphs
                         && self.editor.page_index == self.current_page
                         && self.scheduler.is_some()
                     {
-                        if let Some(sess) = self.session.clone() {
+                        let pending_job = self.session.as_ref().and_then(|sess| {
                             let atlas_gen = sess.ocr_atlas_generation();
                             let cache_key = (sess.doc_id, self.current_page, atlas_gen);
                             let hit = self
@@ -3184,21 +3188,30 @@ impl PdfEditorApp {
                                 .is_some_and(|(k, _)| *k == cache_key);
                             if !hit
                                 && !self.failed_page_atlases.contains(&cache_key)
-                                && self.requested_page_atlases.insert(cache_key)
+                                && !self.requested_page_atlases.contains(&cache_key)
                             {
-                                let job_key = JobKey {
-                                    doc_id: sess.doc_id,
-                                    revision: sess.current_revision(),
-                                    page_index: self.current_page,
-                                    generation: self.generation,
-                                    kind: JobKind::PageGlyphAtlas { atlas_gen },
-                                };
-                                self.enqueue_scheduled_job(ScheduledJob {
-                                    priority: JobPriority::P0ActiveEditCleanSurface,
-                                    key: job_key,
-                                    request: WorkerRequest::PageGlyphAtlas { session: sess, atlas_gen },
-                                });
+                                Some((cache_key, sess.clone(), atlas_gen))
+                            } else {
+                                None
                             }
+                        });
+                        if let Some((cache_key, sess_cloned, atlas_gen)) = pending_job {
+                            self.requested_page_atlases.insert(cache_key);
+                            let job_key = JobKey {
+                                doc_id: sess_cloned.doc_id,
+                                revision: sess_cloned.current_revision(),
+                                page_index: self.current_page,
+                                generation: self.generation,
+                                kind: JobKind::PageGlyphAtlas { atlas_gen },
+                            };
+                            self.enqueue_scheduled_job(ScheduledJob {
+                                priority: JobPriority::P0ActiveEditCleanSurface,
+                                key: job_key,
+                                request: WorkerRequest::PageGlyphAtlas {
+                                    session: sess_cloned,
+                                    atlas_gen,
+                                },
+                            });
                         }
                     }
 

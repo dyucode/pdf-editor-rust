@@ -230,7 +230,7 @@ pub fn materialize_revision_for_page(
                 .zip(shaped_layouts.iter())
                 .map(|(b, l)| (b, l.as_ref()))
                 .collect();
-            let atlas_blocks = session.atlas_source_blocks(page_idx);
+            let atlas_blocks = session.atlas_source_blocks_at_revision(revision, page_idx);
             let any_wants_atlas = scan_blocks
                 .iter()
                 .any(|b| b.scan_params.prefer_same_page_glyphs && b.active_synthesized_patch().is_none());

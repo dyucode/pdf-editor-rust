@@ -1483,6 +1483,7 @@ mod tests {
             current: content,
             geometry: geom,
             scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
             z_order: 1,
             dirty: false,
             version: 0,

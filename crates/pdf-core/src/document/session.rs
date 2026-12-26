@@ -7,7 +7,7 @@ use super::capability::{BlockEngineKind, EditCapability};
 use super::history::RevisionHistory;
 use super::revision::{
     BlockContent, BlockId, DocumentId, EditableBlock, RevisionId, RevisionSnapshot,
-    ScanRepairParams, SourceAnchor,
+    ScanRepairParams, SourceAnchor, SynthesizedScanPatch,
 };
 
 #[derive(Debug, Clone)]
@@ -198,6 +198,14 @@ impl DocumentSession {
 
         let mut next_blocks = self.history.current().blocks.clone();
         let blk = next_blocks.get_mut(&id)?;
+        let new_plain = new_content.plain_text();
+        if blk
+            .synthesized_patch
+            .as_ref()
+            .is_some_and(|p| p.for_plain_text != new_plain || new_content == BlockContent::Deleted)
+        {
+            blk.synthesized_patch = None;
+        }
         blk.current = new_content;
         blk.geometry = new_geometry;
         blk.scan_params = resolved_scan;
@@ -208,8 +216,35 @@ impl DocumentSession {
         let matches_original = !matches!(blk.source, SourceAnchor::Inserted { .. })
             && blk.current == blk.original_content
             && blk.geometry == blk.original_geometry
-            && blk.scan_params == ScanRepairParams::default();
+            && blk.scan_params == ScanRepairParams::default()
+            && blk.synthesized_patch.is_none();
         blk.dirty = !matches_original;
+
+        let rev = RevisionId(self.next_revision_num);
+        self.next_revision_num += 1;
+        self.history.push(RevisionSnapshot {
+            revision: rev,
+            blocks: next_blocks,
+        });
+        Some(rev)
+    }
+
+    pub fn commit_block_synthesized_patch(
+        &mut self,
+        id: BlockId,
+        patch: Option<SynthesizedScanPatch>,
+    ) -> Option<RevisionId> {
+        let existing = self.history.current().blocks.get(&id)?;
+        if existing.synthesized_patch == patch {
+            return None;
+        }
+        let mut next_blocks = self.history.current().blocks.clone();
+        let blk = next_blocks.get_mut(&id)?;
+        blk.synthesized_patch = patch;
+        blk.version += 1;
+        blk.z_order = self.next_z_order;
+        self.next_z_order += 1;
+        blk.dirty = true;
 
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
@@ -302,6 +337,7 @@ impl DocumentSession {
             current: content,
             geometry,
             scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
             z_order: z,
             dirty: true,
             version: 1,
@@ -369,6 +405,7 @@ mod tests {
             current: content,
             geometry: geom,
             scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
             z_order: id,
             dirty: false,
             version: 0,

@@ -600,6 +600,7 @@ pub fn reconstruct_paragraphs(
             current: content,
             geometry: geom,
             scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
             z_order: (idx as u64) + 1,
             dirty: false,
             version: 0,

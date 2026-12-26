@@ -9,7 +9,7 @@ use crate::document::{
 };
 use crate::geometry::{PageViewportTransform, ScreenPoint};
 use crate::rendering::PageRenderer;
-use crate::scan::{composite_scan_edits_onto_page, EffectiveScanResolution};
+use crate::scan::{composite_scan_edits_onto_page_with_atlas, EffectiveScanResolution};
 use crate::typography::{
     embed_shaped_paragraph, resolve_paragraph_layout, FontCatalog, ParagraphLayout,
 };
@@ -174,7 +174,9 @@ pub fn materialize_revision_for_page(
                             *alignment,
                             *auto_shrink,
                         );
-                        if !resolved.missing_characters.is_empty() {
+                        if !resolved.missing_characters.is_empty()
+                            && blk.active_synthesized_patch().is_none()
+                        {
                             return Err(PdfCoreError::FontUnavailable(format!(
                                 "扫描替换文本包含当前可用字体缺失的字符：{:?}，已阻止缺字保存",
                                 resolved.missing_characters
@@ -223,8 +225,16 @@ pub fn materialize_revision_for_page(
                 .zip(shaped_layouts.iter())
                 .map(|(b, l)| (b, l.as_ref()))
                 .collect();
+            let all_page_blocks = session.blocks_at_revision(revision, page_idx);
 
-            composite_scan_edits_onto_page(&mut doc, page_idx, &base_rgb, &pairs, catalog)?;
+            composite_scan_edits_onto_page_with_atlas(
+                &mut doc,
+                page_idx,
+                &base_rgb,
+                &pairs,
+                &all_page_blocks,
+                catalog,
+            )?;
         }
     }
 

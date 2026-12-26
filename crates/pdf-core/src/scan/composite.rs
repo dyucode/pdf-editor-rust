@@ -13,11 +13,12 @@ use crate::content::xobjects::{
     get_inherited_resources, get_page_content_stream_ids, resolve_dict, resolve_obj,
     resolve_page_object_id,
 };
-use crate::document::{BlockContent, EditableBlock, SourceAnchor};
+use crate::document::{BlockContent, EditableBlock, ScanRepairParams, SourceAnchor, SynthesizedScanPatch};
 use crate::geometry::{PagePoint, PageViewportTransform, RectPt, ScreenPoint};
 use crate::typography::{FontCatalog, ParagraphLayout};
 use crate::{PdfCoreError, Result};
 
+use super::glyph_atlas::PageGlyphAtlas;
 use super::inpaint::inpaint_telea_patch;
 
 #[derive(Debug, Clone, Copy)]
@@ -109,14 +110,31 @@ pub fn rasterize_layout_with_scale(
     grain_seed: u64,
     max_side: u32,
 ) -> ParagraphRaster {
+    let params = ScanRepairParams {
+        scan_realism,
+        grain_seed,
+        ..Default::default()
+    };
+    rasterize_layout_with_optics(catalog, layout, dpi, &params, max_side, None)
+}
+
+pub fn rasterize_layout_with_optics(
+    catalog: &mut FontCatalog,
+    layout: &ParagraphLayout,
+    dpi: f64,
+    params: &ScanRepairParams,
+    max_side: u32,
+    atlas: Option<&PageGlyphAtlas>,
+) -> ParagraphRaster {
     let side_limit = max_side.clamp(1, MAX_PARAGRAPH_TEXTURE_SIDE);
     let pad = if side_limit > 16 { 8 } else { 0 };
     let safe_dpi = clamp_paragraph_raster_dpi(layout, dpi, side_limit);
     let mut scale = (safe_dpi / 72.0).max(1e-6);
+    let h_factor = (params.horiz_scale_pct / 100.0).clamp(0.75, 1.30) as f64;
     let req_w = layout
         .lines
         .iter()
-        .map(|l| l.width_pt)
+        .map(|l| l.width_pt * h_factor.max(1.0))
         .fold(layout.bounds_local.width(), f64::max)
         .max(1.0);
     let req_h = layout
@@ -148,6 +166,57 @@ pub fn rasterize_layout_with_scale(
     let mut swash = SwashCache::new();
 
     for glyph in &layout.glyphs {
+        // Tier 1C: Same-page authentic scanned character reuse (`真字拼贴`) when enabled & matched!
+        if params.prefer_same_page_glyphs && glyph.is_cluster_start && glyph.cluster_glyph_count == 1
+        {
+            let mut ch_iter = glyph.unicode_cluster.chars();
+            if let (Some(ch), None) = (ch_iter.next(), ch_iter.next()) {
+                if let Some(tpl) = atlas.and_then(|at| at.get(ch)) {
+                    let nom_h_px = (glyph.font_size_pt * 0.84 * scale).max(2.0);
+                    let dst_h = (nom_h_px * tpl.rel_height as f64).round().max(1.0) as i32;
+                    let tpl_aspect =
+                        tpl.rgba.width() as f64 / (tpl.rgba.height().max(1) as f64);
+                    let dst_w = (dst_h as f64 * tpl_aspect * h_factor).round().max(1.0) as i32;
+                    let base_y =
+                        ((glyph.baseline_y_pt - glyph.y_offset_pt) * scale).round() as i32;
+                    let bot_y =
+                        base_y - (nom_h_px * tpl.rel_bottom_lift as f64).round() as i32;
+                    let top_y = bot_y - dst_h;
+                    let left_x = ((glyph.x_pt + glyph.x_offset_pt) * scale).round() as i32;
+
+                    for row in 0..dst_h {
+                        let py = top_y + row;
+                        if py < 0 || py >= px_h as i32 {
+                            continue;
+                        }
+                        let sv = ((row as f64 + 0.5) / dst_h as f64) * tpl.rgba.height() as f64
+                            - 0.5;
+                        for col in 0..dst_w {
+                            let px = left_x + col;
+                            if px < 0 || px >= px_w as i32 {
+                                continue;
+                            }
+                            let su = ((col as f64 + 0.5) / dst_w as f64)
+                                * tpl.rgba.width() as f64
+                                - 0.5;
+                            let (pr, pg, pb, a) = sample_bilinear_premul_rgba(&tpl.rgba, su, sv);
+                            if a <= 0.004 {
+                                continue;
+                            }
+                            let dst_idx = (py as u32 * px_w + px as u32) as usize;
+                            if a > a_buf[dst_idx] {
+                                a_buf[dst_idx] = a;
+                                r_buf[dst_idx] = (pr / a).clamp(0.0, 255.0);
+                                g_buf[dst_idx] = (pg / a).clamp(0.0, 255.0);
+                                b_buf[dst_idx] = (pb / a).clamp(0.0, 255.0);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
         let Some(entry) = catalog.face(&glyph.face_key) else {
             continue;
         };
@@ -177,9 +246,10 @@ pub fn rasterize_layout_with_scale(
             continue;
         };
 
-        let left = bin_x + swash_img.placement.left;
+        let left = bin_x + (swash_img.placement.left as f64 * h_factor).round() as i32;
         let top = bin_y - swash_img.placement.top;
-        let gw = swash_img.placement.width as i32;
+        let src_gw = swash_img.placement.width as i32;
+        let dst_gw = ((src_gw as f64 * h_factor).round() as i32).max(1);
         let gh = swash_img.placement.height as i32;
 
         for row in 0..gh {
@@ -187,12 +257,19 @@ pub fn rasterize_layout_with_scale(
             if py < 0 || py >= px_h as i32 {
                 continue;
             }
-            for col in 0..gw {
+            for col in 0..dst_gw {
                 let px = left + col;
                 if px < 0 || px >= px_w as i32 {
                     continue;
                 }
-                let src_idx = (row * gw + col) as usize;
+                let src_col = if dst_gw == src_gw {
+                    col
+                } else {
+                    (((col as f64 + 0.5) / dst_gw as f64) * src_gw as f64)
+                        .floor()
+                        .clamp(0.0, (src_gw - 1).max(0) as f64) as i32
+                };
+                let src_idx = (row * src_gw + src_col) as usize;
                 let alpha = match swash_img.content {
                     SwashContent::Mask => {
                         swash_img.data.get(src_idx).copied().unwrap_or(0) as f32 / 255.0
@@ -221,8 +298,51 @@ pub fn rasterize_layout_with_scale(
         }
     }
 
+    // Apply continuous `stroke_weight_delta` morphological alpha thickening/thinning (mimics copier ink spread)
+    let weight_delta = params.stroke_weight_delta.clamp(-0.60, 1.0);
+    if weight_delta.abs() > 0.03 && px_w >= 3 && px_h >= 3 {
+        let prev_a = a_buf.clone();
+        let prev_r = r_buf.clone();
+        let prev_g = g_buf.clone();
+        let prev_b = b_buf.clone();
+        let stride = px_w as usize;
+        for y in 1..(px_h as usize - 1) {
+            for x in 1..(stride - 1) {
+                let idx = y * stride + x;
+                let nbrs = [idx - 1, idx + 1, idx - stride, idx + stride];
+                if weight_delta > 0.0 {
+                    let mut best_n = idx;
+                    let mut max_na = prev_a[idx];
+                    for &n in &nbrs {
+                        if prev_a[n] > max_na {
+                            max_na = prev_a[n];
+                            best_n = n;
+                        }
+                    }
+                    if max_na > prev_a[idx] {
+                        a_buf[idx] =
+                            (prev_a[idx] + weight_delta * (max_na - prev_a[idx])).clamp(0.0, 1.0);
+                        if prev_a[idx] <= 0.02 {
+                            r_buf[idx] = prev_r[best_n];
+                            g_buf[idx] = prev_g[best_n];
+                            b_buf[idx] = prev_b[best_n];
+                        }
+                    }
+                } else {
+                    let min_na = nbrs
+                        .iter()
+                        .map(|&n| prev_a[n])
+                        .fold(prev_a[idx], f32::min);
+                    a_buf[idx] =
+                        (prev_a[idx] + weight_delta * (prev_a[idx] - min_na)).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+
     // Apply scan realism: subtle scanner optical 3x3 MTF blur + deterministic ink mottling
-    let realism = scan_realism.clamp(0.0, 1.0);
+    let realism = params.scan_realism.clamp(0.0, 1.0);
+    let grain_seed = params.grain_seed;
     if realism > 0.05 && px_w >= 3 && px_h >= 3 {
         let orig_a = a_buf.clone();
         let center_w = 1.0 - 0.36 * realism;
@@ -319,11 +439,88 @@ fn sample_bilinear_premul_rgba(img: &RgbaImage, u: f64, v: f64) -> (f32, f32, f3
     )
 }
 
+fn blend_synthesized_patch_onto_rgb(
+    working: &mut RgbImage,
+    patch: &SynthesizedScanPatch,
+    dst_rect_pt: RectPt,
+    sx: f64,
+    sy: f64,
+) {
+    if patch.width == 0 || patch.height == 0 || patch.rgba_pixels.len() < (patch.width * patch.height * 4) as usize {
+        return;
+    }
+    let Some(patch_img) = RgbaImage::from_raw(patch.width, patch.height, patch.rgba_pixels.to_vec()) else {
+        return;
+    };
+    let is_fully_opaque = patch_img.pixels().all(|p| p.0[3] >= 250);
+    let (iw, ih) = (working.width(), working.height());
+    let ox_f = dst_rect_pt.x0 * sx;
+    let oy_f = dst_rect_pt.y0 * sy;
+    let dw_f = (dst_rect_pt.width() * sx).max(1.0);
+    let dh_f = (dst_rect_pt.height() * sy).max(1.0);
+
+    let dst_x0 = ox_f.floor().max(0.0) as u32;
+    let dst_y0 = oy_f.floor().max(0.0) as u32;
+    let dst_x1 = ((ox_f + dw_f).ceil().max(0.0) as u32).min(iw);
+    let dst_y1 = ((oy_f + dh_f).ceil().max(0.0) as u32).min(ih);
+    let feather_px = 4.0f32;
+
+    for py in dst_y0..dst_y1 {
+        let ny = (py as f64 + 0.5 - oy_f) / dh_f;
+        let sv = ny * patch.height as f64 - 0.5;
+        let dist_y = ((py as f64 - oy_f).min(oy_f + dh_f - py as f64)).max(0.0) as f32;
+        let wy = if is_fully_opaque {
+            (dist_y / feather_px).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for px in dst_x0..dst_x1 {
+            let nx = (px as f64 + 0.5 - ox_f) / dw_f;
+            let su = nx * patch.width as f64 - 0.5;
+            let dist_x = ((px as f64 - ox_f).min(ox_f + dw_f - px as f64)).max(0.0) as f32;
+            let wx = if is_fully_opaque {
+                (dist_x / feather_px).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let (pr, pg, pb, raw_a) = sample_bilinear_premul_rgba(&patch_img, su, sv);
+            let a = (raw_a * wx * wy).clamp(0.0, 1.0);
+            if a > 0.003 {
+                let scale_a = if raw_a > 1e-5 { a / raw_a } else { 0.0 };
+                let dp = working.get_pixel(px, py).0;
+                let r = (dp[0] as f32 * (1.0 - a) + pr * scale_a).round().clamp(0.0, 255.0) as u8;
+                let g = (dp[1] as f32 * (1.0 - a) + pg * scale_a).round().clamp(0.0, 255.0) as u8;
+                let b = (dp[2] as f32 * (1.0 - a) + pb * scale_a).round().clamp(0.0, 255.0) as u8;
+                working.put_pixel(px, py, Rgb([r, g, b]));
+            }
+        }
+    }
+}
+
 pub fn render_scan_edits_preview_from_source(
     source_page_rgb: &RgbImage,
     page_width_pt: f64,
     page_height_pt: f64,
     blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    catalog: &mut FontCatalog,
+) -> RgbImage {
+    let local_blocks: Vec<&EditableBlock> = blocks_in_z_order.iter().map(|(b, _)| *b).collect();
+    render_scan_edits_preview_with_atlas_blocks(
+        source_page_rgb,
+        page_width_pt,
+        page_height_pt,
+        blocks_in_z_order,
+        &local_blocks,
+        catalog,
+    )
+}
+
+pub fn render_scan_edits_preview_with_atlas_blocks(
+    source_page_rgb: &RgbImage,
+    page_width_pt: f64,
+    page_height_pt: f64,
+    blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    atlas_source_blocks: &[&EditableBlock],
     catalog: &mut FontCatalog,
 ) -> RgbImage {
     let mut working = source_page_rgb.clone();
@@ -394,7 +591,21 @@ pub fn render_scan_edits_preview_from_source(
         }
     }
 
-    // Pass 2: Composite replacement glyphs in deterministic ascending z_order
+    // Pass 2: Composite replacement glyphs (or AI-synthesized patches / same-page authentic characters) in deterministic ascending z_order
+    let any_wants_atlas = blocks_in_z_order
+        .iter()
+        .any(|(b, _)| b.scan_params.prefer_same_page_glyphs && b.active_synthesized_patch().is_none());
+    let page_atlas = if any_wants_atlas {
+        Some(PageGlyphAtlas::extract_from_page(
+            source_page_rgb,
+            page_width_pt,
+            page_height_pt,
+            atlas_source_blocks,
+        ))
+    } else {
+        None
+    };
+
     let mut sorted: Vec<(&EditableBlock, Option<&ParagraphLayout>)> = blocks_in_z_order.to_vec();
     sorted.sort_by_key(|(b, _)| b.z_order);
 
@@ -402,16 +613,25 @@ pub fn render_scan_edits_preview_from_source(
         if blk.current == BlockContent::Deleted {
             continue;
         }
+        if let Some(ai_patch) = blk.active_synthesized_patch() {
+            let dst_rect = blk.geometry.page_bounds();
+            if dst_rect.intersection(&page_domain).is_some() {
+                blend_synthesized_patch_onto_rgb(&mut working, ai_patch, dst_rect, sx, sy);
+            }
+            continue;
+        }
         let Some(layout) = layout_opt else {
             continue;
         };
-        let raster = rasterize_layout_with_scale(
+        let mut eff_params = blk.scan_params;
+        eff_params.grain_seed ^= blk.id.0;
+        let raster = rasterize_layout_with_optics(
             catalog,
             layout,
             eff_dpi,
-            blk.scan_params.scan_realism,
-            blk.scan_params.grain_seed ^ blk.id.0,
+            &eff_params,
             MAX_PARAGRAPH_TEXTURE_SIDE,
+            page_atlas.as_ref(),
         );
         let rgba = &raster.image;
         let src_scale = raster.pixels_per_point.max(1e-6);
@@ -561,12 +781,32 @@ pub fn composite_scan_edits_onto_page(
     blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
     catalog: &mut FontCatalog,
 ) -> Result<()> {
+    let local_blocks: Vec<&EditableBlock> = blocks_in_z_order.iter().map(|(b, _)| *b).collect();
+    composite_scan_edits_onto_page_with_atlas(
+        doc,
+        page_index,
+        source_page_rgb,
+        blocks_in_z_order,
+        &local_blocks,
+        catalog,
+    )
+}
+
+pub fn composite_scan_edits_onto_page_with_atlas(
+    doc: &mut Document,
+    page_index: u32,
+    source_page_rgb: &RgbImage,
+    blocks_in_z_order: &[(&EditableBlock, Option<&ParagraphLayout>)],
+    atlas_source_blocks: &[&EditableBlock],
+    catalog: &mut FontCatalog,
+) -> Result<()> {
     if blocks_in_z_order.is_empty() {
         return Ok(());
     }
-    // R3-B2: Reject scan compositing if any replacement layout has unresolved missing characters!
+    // R3-B2: Reject scan compositing if any replacement layout has unresolved missing characters
+    // UNLESS an active AI-synthesized patch covers that block!
     for (blk, lay_opt) in blocks_in_z_order {
-        if blk.current != BlockContent::Deleted {
+        if blk.current != BlockContent::Deleted && blk.active_synthesized_patch().is_none() {
             if let Some(lay) = lay_opt {
                 if !lay.missing_characters.is_empty() {
                     return Err(PdfCoreError::FontUnavailable(format!(
@@ -589,12 +829,12 @@ pub fn composite_scan_edits_onto_page(
     let (page_w_pt, page_h_pt) = viewport.page_dimensions_pt();
 
     // 1. Render composite from source raster at source-aware resolution
-    // (Note: hidden Tr=3 OCR glyphs are stripped beforehand in a single unified stream rewrite pass — fixes B4!)
-    let composited = render_scan_edits_preview_from_source(
+    let composited = render_scan_edits_preview_with_atlas_blocks(
         source_page_rgb,
         page_w_pt,
         page_h_pt,
         blocks_in_z_order,
+        atlas_source_blocks,
         catalog,
     );
 
@@ -943,6 +1183,7 @@ mod tests {
                     current: content,
                     geometry: geom,
                     scan_params: ScanRepairParams::default(),
+                    synthesized_patch: None,
                     z_order: ver,
                     dirty: true,
                     version: ver,
@@ -1073,6 +1314,7 @@ mod tests {
                     current: c,
                     geometry: g,
                     scan_params: ScanRepairParams::default(),
+                    synthesized_patch: None,
                     z_order: z,
                     dirty: true,
                     version: 1,
@@ -1191,6 +1433,7 @@ mod tests {
             current: BlockContent::Deleted,
             geometry: ParagraphGeometry::from_page_rect(off_rect),
             scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
             z_order: 1,
             dirty: true,
             version: 1,
@@ -1240,6 +1483,7 @@ mod tests {
                 scan_realism: 0.0,
                 ..Default::default()
             },
+            synthesized_patch: None,
             z_order: 2,
             dirty: true,
             version: 1,

@@ -1142,6 +1142,7 @@ mod tests {
                 },
                 geometry: geom0,
                 scan_params: crate::document::ScanRepairParams::default(),
+                synthesized_patch: None,
                 z_order: 1,
                 dirty: true,
                 version: 1,
@@ -1479,6 +1480,7 @@ mod tests {
                     scan_realism: 0.0,
                     ..Default::default()
                 },
+                synthesized_patch: None,
                 z_order: 1,
                 dirty: true,
                 version: 1,
@@ -1865,6 +1867,7 @@ mod tests {
                     scan_realism: 0.0,
                     ..Default::default()
                 },
+                synthesized_patch: None,
                 z_order: 1,
                 dirty: true,
                 version: 1,

@@ -69,6 +69,14 @@ fn candidate_system_font_paths() -> Vec<PathBuf> {
             "Dengb.ttf",
             "simkai.ttf",
             "simfang.ttf",
+            "STZHONGS.TTF",
+            "STSONG.TTF",
+            "STFANGSO.TTF",
+            "STKAI.TTF",
+            "STXIHEI.TTF",
+            "FZXBSJW.TTF",
+            "simli.ttf",
+            "simyou.ttf",
             "arial.ttf",
             "arialbd.ttf",
             "ariali.ttf",
@@ -77,14 +85,51 @@ fn candidate_system_font_paths() -> Vec<PathBuf> {
             "timesbd.ttf",
             "timesi.ttf",
             "timesbi.ttf",
+            "cour.ttf",
+            "courbd.ttf",
+            "couri.ttf",
+            "courbi.ttf",
+            "georgia.ttf",
+            "georgiab.ttf",
+            "georgiai.ttf",
+            "GARA.TTF",
+            "GARABD.TTF",
+            "GARAIT.TTF",
+            "pala.ttf",
+            "palab.ttf",
+            "palai.ttf",
+            "cambria.ttc",
+            "cambriab.ttf",
             "calibri.ttf",
             "calibrib.ttf",
+            "tahoma.ttf",
+            "tahomabd.ttf",
+            "verdana.ttf",
+            "verdanab.ttf",
             "consola.ttf",
             "consolab.ttf",
         ] {
             let p = sys_fonts.join(name);
             if p.exists() {
                 paths.push(p);
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let user_fonts = PathBuf::from(local_app)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+            if let Ok(entries) = fs::read_dir(user_fonts) {
+                for entry in entries.flatten().take(24) {
+                    let p = entry.path();
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc")
+                            && fs::metadata(&p).is_ok_and(|m| m.len() <= 25 * 1024 * 1024)
+                        {
+                            paths.push(p);
+                        }
+                    }
+                }
             }
         }
     }
@@ -94,11 +139,16 @@ fn candidate_system_font_paths() -> Vec<PathBuf> {
             "/System/Library/Fonts/PingFang.ttc",
             "/System/Library/Fonts/Supplemental/Songti.ttc",
             "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Supplemental/Kaiti.ttc",
             "/System/Library/Fonts/Helvetica.ttc",
             "/System/Library/Fonts/Times.ttc",
             "/System/Library/Fonts/Menlo.ttc",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+            "/System/Library/Fonts/Supplemental/Palatino.ttc",
+            "/System/Library/Fonts/Supplemental/Tahoma.ttf",
         ] {
             let pb = PathBuf::from(p);
             if pb.exists() {
@@ -267,6 +317,10 @@ impl FontCatalog {
                 || lower_fam.contains("times")
                 || lower_fam.contains("kai")
                 || lower_fam.contains("fang")
+                || lower_fam.contains("georgia")
+                || lower_fam.contains("garamond")
+                || lower_fam.contains("palatino")
+                || lower_fam.contains("cambria")
                 || lower_fam.contains("serif");
 
             let embedding_allowed = parsed
@@ -276,11 +330,20 @@ impl FontCatalog {
 
             let display_label = match lower_fam.as_str() {
                 s if s.contains("microsoft yahei") => "微软雅黑".to_string(),
+                s if s.contains("stzhongsong") => "华文中宋".to_string(),
+                s if s.contains("stfangsong") => "华文仿宋".to_string(),
+                s if s.contains("stkaiti") => "华文楷体".to_string(),
+                s if s.contains("stsong") => "华文宋体".to_string(),
+                s if s.contains("stxihei") => "华文细黑".to_string(),
+                s if s.contains("xiaobiaosong") || s.contains("fzxbs") => "方正小标宋".to_string(),
                 s if s.contains("simsun") => "宋体".to_string(),
                 s if s.contains("simhei") => "黑体".to_string(),
                 s if s.contains("dengxian") => "等线".to_string(),
                 s if s.contains("kaiti") => "楷体".to_string(),
                 s if s.contains("fangsong") => "仿宋".to_string(),
+                s if s.contains("lisu") => "隶书".to_string(),
+                s if s.contains("youyuan") => "幼圆".to_string(),
+                s if s.contains("courier new") => "Courier New (打字机)".to_string(),
                 _ => family_name.clone(),
             };
 

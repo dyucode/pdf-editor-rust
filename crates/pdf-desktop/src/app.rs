@@ -3090,6 +3090,7 @@ mod tests {
             current: BlockContent::Deleted,
             geometry: erase_geom,
             scan_params: ScanRepairParams::default(),
+            synthesized_patch: None,
             z_order: 1,
             dirty: true,
             version: 1,

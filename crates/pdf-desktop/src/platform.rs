@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ai_font_synth::AiFontProviderConfig;
 use crate::theme::ThemePreference;
 
 #[derive(Debug, Clone, Default)]
@@ -65,12 +66,14 @@ pub struct RecentFileEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UserPreferences {
     pub recent_files: Vec<RecentFileEntry>,
     pub record_recent: bool,
     pub dismissed_first_open_hint: bool,
     pub show_thumbnails: bool,
     pub theme_name: String,
+    pub ai_font_provider: AiFontProviderConfig,
 }
 
 impl Default for UserPreferences {
@@ -81,6 +84,7 @@ impl Default for UserPreferences {
             dismissed_first_open_hint: false,
             show_thumbnails: true,
             theme_name: "system".to_string(),
+            ai_font_provider: AiFontProviderConfig::default(),
         }
     }
 }
@@ -175,7 +179,11 @@ pub fn save_user_preferences(prefs: &UserPreferences) {
         return;
     };
     if fs::create_dir_all(&dir).is_ok() {
-        if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let mut disk_copy = prefs.clone();
+        if !disk_copy.ai_font_provider.persist_api_key {
+            disk_copy.ai_font_provider.api_key.clear();
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&disk_copy) {
             let _ = fs::write(dir.join("preferences.json"), json);
         }
     }

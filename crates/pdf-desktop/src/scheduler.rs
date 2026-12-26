@@ -15,7 +15,9 @@ use pdf_core::document::{
 use pdf_core::export::materialize_revision_for_page;
 use pdf_core::geometry::{PageViewportTransform, ParagraphGeometry, RectPt, ScreenPoint};
 use pdf_core::rendering::{PageRenderer, RgbaBitmap, TileCoord};
-use pdf_core::scan::{sample_deep_ink_and_paper, OcrBackend, TractPaddleOcr};
+use pdf_core::scan::{
+    fit_scanned_font_and_optics, sample_deep_ink_and_paper, OcrBackend, TractPaddleOcr,
+};
 use pdf_core::typography::FontCatalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -558,15 +560,16 @@ fn execute_job(
                     .map(|px| px * sy)
                     .unwrap_or_else(|| rect_pt.height());
                 let est_fs = estimate_ocr_font_size_pt(rect_pt.height(), &[trimmed_h_pt]);
+                let fit = fit_scanned_font_and_optics(catalog, &crop, &ob.text, &sample);
                 let geom = ParagraphGeometry::from_page_rect(rect_pt);
                 let content = BlockContent::Text {
                     spans: vec![RichSpan {
                         text: ob.text,
-                        font_family: "SimSun".to_string(),
+                        font_family: fit.font_family,
                         font_size_pt: est_fs,
                         color: sample.ink_color,
-                        bold: sample.is_bold,
-                        italic: false,
+                        bold: fit.bold,
+                        italic: fit.italic,
                     }],
                     line_height_factor: 1.28,
                     alignment: TextAlignment::Left,
@@ -586,7 +589,12 @@ fn execute_job(
                     original_geometry: geom,
                     current: content,
                     geometry: geom,
-                    scan_params: ScanRepairParams::default(),
+                    scan_params: ScanRepairParams {
+                        scan_realism: fit.scan_realism,
+                        stroke_weight_delta: fit.stroke_weight_delta,
+                        horiz_scale_pct: fit.horiz_scale_pct,
+                        ..Default::default()
+                    },
                     synthesized_patch: None,
                     z_order: 100 + idx as u64,
                     dirty: false,
@@ -728,14 +736,15 @@ fn execute_job(
                 detected_line_heights_pt.push(single_h);
             }
             let est_fs = estimate_ocr_font_size_pt(clipped_rect.height(), &detected_line_heights_pt);
+            let fit = fit_scanned_font_and_optics(catalog, &crop, &recognized_text, &sample);
             let content = BlockContent::Text {
                 spans: vec![RichSpan {
                     text: recognized_text,
-                    font_family: "SimSun".to_string(),
+                    font_family: fit.font_family,
                     font_size_pt: est_fs,
                     color: sample.ink_color,
-                    bold: sample.is_bold,
-                    italic: false,
+                    bold: fit.bold,
+                    italic: fit.italic,
                 }],
                 line_height_factor: 1.3,
                 alignment: TextAlignment::Left,
@@ -756,7 +765,12 @@ fn execute_job(
                 original_geometry: geom,
                 current: content,
                 geometry: geom,
-                scan_params: ScanRepairParams::default(),
+                scan_params: ScanRepairParams {
+                    scan_realism: fit.scan_realism,
+                    stroke_weight_delta: fit.stroke_weight_delta,
+                    horiz_scale_pct: fit.horiz_scale_pct,
+                    ..Default::default()
+                },
                 synthesized_patch: None,
                 z_order: 0,
                 dirty: false,

@@ -14,6 +14,7 @@ use pdf_core::content::xobjects::resolve_page_object_id;
 use pdf_core::content::LayoutGranularity;
 use pdf_core::document::{
     BlockEngineKind, BlockId, DocumentId, DocumentSession, RevisionId, ScanRepairParams,
+    SynthesizedScanPatch,
 };
 use pdf_core::export::{
     atomic_write_bytes_to_path, pdf_has_digital_signature, FileFingerprint, SaveCoordinator,
@@ -24,6 +25,9 @@ use pdf_core::rendering::{open_pdf_session, MemoryBudgetCache, PageRenderer, Rgb
 use pdf_core::typography::FontCatalog;
 use pdf_core::PdfCoreError;
 
+use crate::ai_font_synth::{
+    prepare_synthesis_request_from_session, synthesize_with_config, AiFontProviderKind,
+};
 use crate::canvas::{render_document_canvas, CanvasEvent, CanvasRenderContext, CanvasUiState};
 use crate::commands::{poll_global_shortcuts, ActiveTool, AppShortcut};
 use crate::paragraph_editor::ParagraphEditingSession;
@@ -86,6 +90,15 @@ enum AsyncPngExportMessage {
     Completed {
         path: PathBuf,
         result: Result<(), String>,
+    },
+}
+
+enum AsyncAiSynthMessage {
+    Completed {
+        doc_id: DocumentId,
+        block_id: BlockId,
+        expected_plain_text: String,
+        result: Result<SynthesizedScanPatch, String>,
     },
 }
 
@@ -181,6 +194,9 @@ pub struct PdfEditorApp {
     png_tx: Sender<AsyncPngExportMessage>,
     png_rx: Receiver<AsyncPngExportMessage>,
     pub inflight_png_exports: Arc<AtomicUsize>,
+    ai_tx: Sender<AsyncAiSynthMessage>,
+    ai_rx: Receiver<AsyncAiSynthMessage>,
+    pub inflight_ai_synth: Arc<AtomicUsize>,
 
     scheduler: Option<PriorityScheduler>,
     generation: u64,
@@ -204,6 +220,7 @@ pub struct PdfEditorApp {
     pending_open_modal: Option<PendingOpenRequest>,
     show_signature_confirm_modal: Option<SignatureConfirmState>,
     show_unencrypted_overwrite_modal: Option<SignatureConfirmState>,
+    pub show_ai_settings_modal: bool,
     allow_verified_close: bool,
 }
 
@@ -214,6 +231,7 @@ impl PdfEditorApp {
         let available_families = catalog.list_unique_families();
         let (save_tx, save_rx) = mpsc::channel();
         let (png_tx, png_rx) = mpsc::channel();
+        let (ai_tx, ai_rx) = mpsc::channel();
         let prefs = UserPreferences::default();
         let extra_fonts_dir = assets.fonts_dir.clone();
 
@@ -253,6 +271,9 @@ impl PdfEditorApp {
             png_tx,
             png_rx,
             inflight_png_exports: Arc::new(AtomicUsize::new(0)),
+            ai_tx,
+            ai_rx,
+            inflight_ai_synth: Arc::new(AtomicUsize::new(0)),
             scheduler: None,
             generation: 1,
             failed_render_keys: HashSet::new(),
@@ -272,6 +293,7 @@ impl PdfEditorApp {
             pending_open_modal: None,
             show_signature_confirm_modal: None,
             show_unencrypted_overwrite_modal: None,
+            show_ai_settings_modal: false,
             allow_verified_close: false,
         }
     }
@@ -519,6 +541,7 @@ impl PdfEditorApp {
             || self.show_close_modal
             || self.show_signature_confirm_modal.is_some()
             || self.show_unencrypted_overwrite_modal.is_some()
+            || self.show_ai_settings_modal
     }
 
     pub fn requires_unencrypted_overwrite_confirmation(&self, dest: &Path) -> bool {
@@ -1058,6 +1081,53 @@ impl PdfEditorApp {
     }
 
     fn poll_worker_results(&mut self, ctx: &egui::Context) {
+        while let Ok(ai_msg) = self.ai_rx.try_recv() {
+            match ai_msg {
+                AsyncAiSynthMessage::Completed {
+                    doc_id,
+                    block_id,
+                    expected_plain_text,
+                    result,
+                } => match result {
+                    Ok(patch) => {
+                        let doc_matches = self
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.doc_id == doc_id);
+                        let text_still_matches = if self.editor.active_block == Some(block_id) {
+                            self.editor.draft_plain_text() == expected_plain_text
+                        } else {
+                            self.session
+                                .as_ref()
+                                .and_then(|s| s.block(block_id))
+                                .is_some_and(|b| b.current.plain_text() == expected_plain_text)
+                        };
+                        if !doc_matches || !text_still_matches {
+                            self.status_banner = Some(
+                                "AI 字体复现已完成，但当前文本已被继续修改，已忽略旧版贴图结果".into(),
+                            );
+                            continue;
+                        }
+                        let provider_lbl = patch.provider_label.clone();
+                        if let Some(sess) = &mut self.session {
+                            sess.commit_block_synthesized_patch(block_id, Some(patch.clone()));
+                        }
+                        if self.editor.active_block == Some(block_id) {
+                            self.editor.draft_synthesized_patch = Some(patch);
+                            self.editor.invalidate_preview_texture();
+                        }
+                        self.on_revision_changed();
+                        self.status_banner = Some(format!(
+                            "✓ 已通过 {provider_lbl} 复现原扫描件字体风格（按 Ctrl+Z 可撤销，再次修改文字将自动恢复普通排版）"
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("⚠ AI 字体复现失败：{err}"));
+                    }
+                },
+            }
+        }
+
         while let Ok(png_msg) = self.png_rx.try_recv() {
             match png_msg {
                 AsyncPngExportMessage::Completed { path, result } => match result {
@@ -1530,6 +1600,88 @@ impl PdfEditorApp {
         });
     }
 
+    fn trigger_ai_font_synthesis(&mut self, ctx: &egui::Context) {
+        if self.prefs.ai_font_provider.kind == AiFontProviderKind::Disabled {
+            self.show_ai_settings_modal = true;
+            self.status_banner = Some(
+                "请先选择本地模型服务或配置外部大模型 API 接口，保存后即可一键复现原扫描字体".into(),
+            );
+            return;
+        }
+        if self.editor.ime.is_composing() {
+            self.status_banner = Some("请先按空格或回车确认当前输入法候选词后再执行 AI 复现".into());
+            return;
+        }
+        let Some(block_id) = self.editor.active_block else {
+            return;
+        };
+        if self.editor.engine != BlockEngineKind::ScannedImage {
+            return;
+        }
+        let page_index = self.editor.page_index;
+        let target_text = self.editor.draft_plain_text().to_string();
+        if target_text.trim().is_empty() {
+            self.status_banner = Some("当前文字为空，如需无痕清理请点击「智能擦除」".into());
+            return;
+        }
+        let target_rect = self.editor.draft_geometry.page_bounds();
+        let scan_params = self.editor.draft_scan_params;
+
+        // Commit current text/geometry edits first so the revision reflects `target_text` while AI runs in background
+        if let Some(sess) = &mut self.session {
+            if self.editor.commit_to_document(sess).is_some() {
+                self.on_revision_changed();
+            }
+        }
+        self.canvas_state.toolbar_anchor = None;
+
+        let Some(sess_snapshot) = self.session.clone() else {
+            return;
+        };
+        let doc_id = sess_snapshot.doc_id;
+        let cfg = self.prefs.ai_font_provider.clone();
+        let badge = cfg.kind.short_badge();
+        let tx = self.ai_tx.clone();
+        let ctx_cl = ctx.clone();
+
+        struct InflightAiGuard(Arc<AtomicUsize>);
+        impl Drop for InflightAiGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let inflight = self.inflight_ai_synth.clone();
+        inflight.fetch_add(1, Ordering::SeqCst);
+        self.status_banner = Some(format!("⟳ 正在调用 {badge} 按原扫描笔锋复现「{target_text}」…"));
+
+        thread::spawn(move || {
+            let _guard = InflightAiGuard(inflight);
+            let res = prepare_synthesis_request_from_session(
+                &sess_snapshot,
+                page_index,
+                block_id,
+                &target_text,
+                target_rect,
+                &scan_params,
+            )
+            .and_then(|req| synthesize_with_config(&cfg, &req))
+            .map(|resp| SynthesizedScanPatch {
+                for_plain_text: target_text.clone(),
+                width: resp.rgba_width,
+                height: resp.rgba_height,
+                rgba_pixels: Arc::from(resp.rgba_pixels.into_boxed_slice()),
+                provider_label: resp.provider_label,
+            });
+            let _ = tx.send(AsyncAiSynthMessage::Completed {
+                doc_id,
+                block_id,
+                expected_plain_text: target_text,
+                result: res,
+            });
+            ctx_cl.request_repaint();
+        });
+    }
+
     fn trigger_export_png(&mut self, ctx: &egui::Context) {
         if self.editor.ime.is_composing() {
             self.status_banner = Some("请先按空格或回车确认当前输入法候选词后再导出图片".into());
@@ -1773,6 +1925,18 @@ impl PdfEditorApp {
                                 .clicked()
                             {
                                 self.granularity = LayoutGranularity::SingleLine;
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new("扫描件 AI 字体复现").strong());
+                            if ui
+                                .button(format!(
+                                    "AI 字体复现接口设置（当前：{}）…",
+                                    self.prefs.ai_font_provider.kind.short_badge()
+                                ))
+                                .clicked()
+                            {
+                                ui.close();
+                                self.show_ai_settings_modal = true;
                             }
                             ui.separator();
                             if ui
@@ -2635,6 +2799,138 @@ impl PdfEditorApp {
             }
         }
 
+        if self.show_ai_settings_modal {
+            let mut close_settings = false;
+            egui::Window::new("AI 字体复现接口设置")
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(480.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "默认已启用纯 Rust 离线视觉字体匹配与同页真字拼贴。当原扫描件含罕见花体、老铅字或手写体时，可在此选配本地模型或外部 API：",
+                        )
+                        .size(12.5)
+                        .color(self.tokens.text_muted),
+                    );
+                    ui.add_space(8.0);
+
+                    let cur_kind = self.prefs.ai_font_provider.kind;
+                    for candidate in [
+                        AiFontProviderKind::Disabled,
+                        AiFontProviderKind::LocalHttp,
+                        AiFontProviderKind::OpenAiCompatible,
+                        AiFontProviderKind::GeminiApi,
+                    ] {
+                        if ui
+                            .radio(cur_kind == candidate, candidate.label())
+                            .clicked()
+                        {
+                            self.prefs
+                                .ai_font_provider
+                                .apply_preset_if_switching(candidate);
+                        }
+                    }
+
+                    if self.prefs.ai_font_provider.kind != AiFontProviderKind::Disabled {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        egui::Grid::new("ai_font_provider_cfg_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label("接口地址 (URL):");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.prefs.ai_font_provider.endpoint_url,
+                                    )
+                                    .desired_width(330.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("模型名称 (Model):");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.prefs.ai_font_provider.model_name,
+                                    )
+                                    .desired_width(330.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("API Key:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.prefs.ai_font_provider.api_key,
+                                    )
+                                    .password(true)
+                                    .hint_text(
+                                        if self.prefs.ai_font_provider.kind
+                                            == AiFontProviderKind::LocalHttp
+                                        {
+                                            "本地无鉴权服务可留空"
+                                        } else {
+                                            "请输入 API Key（仅按需请求时使用）"
+                                        },
+                                    )
+                                    .desired_width(330.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("请求超时 (秒):");
+                                ui.add(egui::Slider::new(
+                                    &mut self.prefs.ai_font_provider.timeout_secs,
+                                    10..=300,
+                                ));
+                                ui.end_row();
+                            });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.prefs.ai_font_provider.persist_api_key,
+                            "在本机配置文件中记住 API Key（取消勾选则仅本次运行期间有效）",
+                        );
+
+                        if self.prefs.ai_font_provider.kind == AiFontProviderKind::LocalHttp {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "本地协议说明：POST JSON 包含 reference_image_base64、clean_background_base64、source_text、target_text；返回 {\"image_base64\": \"...\"} 或 Ollama images 数组即可。",
+                                )
+                                .size(11.5)
+                                .color(self.tokens.text_muted),
+                            );
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new("  保存设置  ")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .clicked()
+                            || ui.button("确定").clicked()
+                        {
+                            save_user_preferences(&self.prefs);
+                            close_settings = true;
+                        }
+                        if ui.button("关闭").clicked() {
+                            save_user_preferences(&self.prefs);
+                            close_settings = true;
+                        }
+                    });
+                });
+            if close_settings {
+                self.show_ai_settings_modal = false;
+            }
+        }
+
         if self.show_close_modal {
             egui::Window::new("尚未保存修改")
                 .order(egui::Order::Foreground)
@@ -2821,6 +3117,8 @@ impl PdfEditorApp {
                         .map(|(id, t)| (id.block_id, t));
 
                     let input_blocked = self.has_blocking_modal();
+                    let ai_badge = self.prefs.ai_font_provider.kind.short_badge();
+                    let ai_inflight = self.inflight_ai_synth.load(Ordering::SeqCst) > 0;
                     let canvas_events = {
                         let sess_mut = self.session.as_mut().unwrap();
                         let mut cctx = CanvasRenderContext {
@@ -2837,6 +3135,8 @@ impl PdfEditorApp {
                             original_page_tex: orig_tex,
                             active_clean_tex,
                             prewarmed_clean_tex,
+                            ai_provider_badge: ai_badge,
+                            ai_synth_inflight: ai_inflight,
                             state: &mut self.canvas_state,
                             tokens: self.tokens,
                         };
@@ -2874,6 +3174,12 @@ impl PdfEditorApp {
                                 erase_only,
                             } => {
                                 self.request_region_repair(page_rect, erase_only);
+                            }
+                            CanvasEvent::TriggerAiFontSynthesis => {
+                                self.trigger_ai_font_synthesis(&ctx);
+                            }
+                            CanvasEvent::OpenAiFontSettings => {
+                                self.show_ai_settings_modal = true;
                             }
                             CanvasEvent::StatusNotice(msg) => {
                                 self.status_banner = Some(msg);
@@ -4003,6 +4309,52 @@ mod tests {
         assert!(
             app.has_pinned_clean_surface_for_active_block(),
             "R3-M1 failure: native vector clean surface was rejected after on_revision_changed()!"
+        );
+
+        // 4. AI Font Settings modal isolation, legacy preferences backward-compat, & stale async AI patch rejection!
+        let legacy_json = r#"{"recent_files":[],"record_recent":true,"dismissed_first_open_hint":false,"show_thumbnails":true,"theme_name":"dark"}"#;
+        let parsed_legacy: UserPreferences = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed_legacy.ai_font_provider.kind, AiFontProviderKind::Disabled);
+
+        app.show_ai_settings_modal = true;
+        assert!(app.has_blocking_modal());
+        let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
+            app.render_workspace_ui(ui);
+        });
+        assert!(
+            app.last_canvas_size.x > 600.0 && app.last_canvas_size.y > 500.0,
+            "AI settings modal must preserve CentralPanel layout height!"
+        );
+        app.show_ai_settings_modal = false;
+
+        // Stale async AI completion arriving after user modified block text MUST NOT overwrite newer text!
+        app.editor
+            .handle_text_insert("【后续又改了新字】", 2.0, &mut app.catalog);
+        let doc_id = app.session.as_ref().unwrap().doc_id;
+        let _ = app.ai_tx.send(AsyncAiSynthMessage::Completed {
+            doc_id,
+            block_id: native_bid,
+            expected_plain_text: "旧版已被覆盖的文本".into(),
+            result: Ok(SynthesizedScanPatch {
+                for_plain_text: "旧版已被覆盖的文本".into(),
+                width: 8,
+                height: 8,
+                rgba_pixels: Arc::from(vec![255u8; 8 * 8 * 4].into_boxed_slice()),
+                provider_label: "LocalAI".into(),
+            }),
+        });
+        app.poll_worker_results(&ctx);
+        assert!(
+            app.editor.draft_synthesized_patch.is_none()
+                && app
+                    .session
+                    .as_ref()
+                    .unwrap()
+                    .block(native_bid)
+                    .unwrap()
+                    .synthesized_patch
+                    .is_none(),
+            "Stale AI synthesis completion overwrote block after user changed text!"
         );
     }
 }

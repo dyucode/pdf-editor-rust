@@ -192,6 +192,8 @@ pub enum ToolbarAction {
     SetColor(ColorRgba),
     SetAlignment(TextAlignment),
     UpdateScanParams(ScanRepairParams),
+    TriggerAiFontSynthesis,
+    OpenAiFontSettings,
     EraseScanBackgroundOnly,
     DeleteBlock,
     CommitBlock,
@@ -210,6 +212,9 @@ pub struct ToolbarRenderProps<'a> {
     pub color: ColorRgba,
     pub alignment: TextAlignment,
     pub scan_params: ScanRepairParams,
+    pub has_synthesized_patch: bool,
+    pub ai_provider_badge: &'a str,
+    pub ai_synth_inflight: bool,
     pub ocr_confidence: Option<f32>,
     pub tokens: ThemeTokens,
 }
@@ -384,18 +389,73 @@ pub fn render_floating_toolbar(
                         ui.menu_button("墨迹融合 ▾", |ui| {
                             interacting = true;
                             let mut p = props.scan_params;
-                            ui.label(egui::RichText::new("扫描件真实感与背景修复").strong());
+                            ui.label(egui::RichText::new("扫描件字体质感与背景修复").strong());
+                            let r0 = ui
+                                .checkbox(
+                                    &mut p.prefer_same_page_glyphs,
+                                    "同页真字拼贴（优先复用本页原图数字/字符像素）",
+                                )
+                                .on_hover_text("适合修改日期、编号、金额：优先从本页原扫描图提取真实字符像素拼贴，缺失字符自动回退匹配字体");
                             let r1 = ui.add(
-                                egui::Slider::new(&mut p.scan_realism, 0.0..=1.0).text("墨迹融合度"),
+                                egui::Slider::new(&mut p.scan_realism, 0.0..=1.0).text("扫描模糊融合度"),
+                            );
+                            let r_w = ui.add(
+                                egui::Slider::new(&mut p.stroke_weight_delta, -0.45..=0.90)
+                                    .text("笔画粗细微调"),
+                            );
+                            let r_h = ui.add(
+                                egui::Slider::new(&mut p.horiz_scale_pct, 82.0..=120.0)
+                                    .text("字宽比例 (%)"),
                             );
                             let mut dil = p.mask_dilation_px as u32;
-                            let r2 = ui.add(egui::Slider::new(&mut dil, 1..=6).text("笔画掩膜扩展"));
+                            let r2 = ui.add(egui::Slider::new(&mut dil, 1..=6).text("背景掩膜扩展"));
                             p.mask_dilation_px = dil as u8;
                             let r3 = ui.checkbox(&mut p.protect_lines, "保护穿过文字的表格线");
-                            if r1.changed() || r2.changed() || r3.changed() {
+                            ui.separator();
+                            if ui
+                                .button(format!("配置 AI 字体接口（当前：{}）…", props.ai_provider_badge))
+                                .clicked()
+                            {
+                                ui.close();
+                                actions.push(ToolbarAction::OpenAiFontSettings);
+                            }
+                            if r0.changed()
+                                || r1.changed()
+                                || r_w.changed()
+                                || r_h.changed()
+                                || r2.changed()
+                                || r3.changed()
+                            {
                                 actions.push(ToolbarAction::UpdateScanParams(p));
                             }
                         });
+
+                        let ai_lbl = if props.ai_synth_inflight {
+                            "⟳ AI 复现中…"
+                        } else if props.has_synthesized_patch {
+                            "✨ AI 已精绘"
+                        } else {
+                            "✨ AI 复现字体"
+                        };
+                        let ai_col = if props.has_synthesized_patch {
+                            props.tokens.scan_accent
+                        } else {
+                            props.tokens.accent_text
+                        };
+                        if ui
+                            .add_enabled(
+                                !props.ai_synth_inflight,
+                                egui::Button::new(egui::RichText::new(ai_lbl).color(ai_col).strong()),
+                            )
+                            .on_hover_text(format!(
+                                "调用本地模型或外部 API（{}）按原扫描截图笔锋 1:1 复现当前修改文字；若未配置将打开接口设置",
+                                props.ai_provider_badge
+                            ))
+                            .clicked()
+                        {
+                            interacting = true;
+                            actions.push(ToolbarAction::TriggerAiFontSynthesis);
+                        }
 
                         if ui
                             .button("智能擦除")

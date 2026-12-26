@@ -51,6 +51,8 @@ pub enum CanvasEvent {
         page_rect: RectPt,
         erase_only: bool,
     },
+    TriggerAiFontSynthesis,
+    OpenAiFontSettings,
     StatusNotice(String),
 }
 
@@ -68,6 +70,8 @@ pub struct CanvasRenderContext<'a> {
     pub original_page_tex: Option<&'a egui::TextureHandle>,
     pub active_clean_tex: Option<(BlockId, &'a egui::TextureHandle)>,
     pub prewarmed_clean_tex: Option<(BlockId, &'a egui::TextureHandle)>,
+    pub ai_provider_badge: &'a str,
+    pub ai_synth_inflight: bool,
     pub state: &'a mut CanvasUiState,
     pub tokens: ThemeTokens,
 }
@@ -840,7 +844,7 @@ pub fn render_document_canvas(
 
         if !c.input_blocked {
             let tb_size = if c.editor.engine == BlockEngineKind::ScannedImage {
-                egui::vec2(850.0, 44.0)
+                egui::vec2(960.0, 44.0)
             } else {
                 egui::vec2(690.0, 44.0)
             };
@@ -865,6 +869,9 @@ pub fn render_document_canvas(
                 color: primary.color,
                 alignment: c.editor.draft_alignment,
                 scan_params: c.editor.draft_scan_params,
+                has_synthesized_patch: c.editor.active_draft_synthesized_patch().is_some(),
+                ai_provider_badge: c.ai_provider_badge,
+                ai_synth_inflight: c.ai_synth_inflight,
                 ocr_confidence: c.editor.ocr_confidence,
                 tokens: c.tokens,
             };
@@ -905,6 +912,22 @@ pub fn render_document_canvas(
             }
 
             for act in tb_actions {
+                match &act {
+                    crate::floating_toolbar::ToolbarAction::TriggerAiFontSynthesis => {
+                        events.push(CanvasEvent::TriggerAiFontSynthesis);
+                        continue;
+                    }
+                    crate::floating_toolbar::ToolbarAction::OpenAiFontSettings => {
+                        events.push(CanvasEvent::OpenAiFontSettings);
+                        continue;
+                    }
+                    _ => {}
+                }
+                let prev_bg = (
+                    c.editor.draft_scan_params.mask_dilation_px,
+                    c.editor.draft_scan_params.protect_lines,
+                    c.editor.draft_scan_params.grain_seed,
+                );
                 let new_scan_params = match &act {
                     crate::floating_toolbar::ToolbarAction::UpdateScanParams(p) => Some(*p),
                     _ => None,
@@ -917,11 +940,18 @@ pub fn render_document_canvas(
                     c.state.toolbar_anchor = None;
                 } else if let (Some(params), Some(bid)) = (new_scan_params, c.editor.active_block)
                 {
-                    // M2: Regenerate live repaired background whenever scan repair settings change!
-                    events.push(CanvasEvent::RequestCleanSurfaceWithScanParams {
-                        block_id: bid,
-                        params,
-                    });
+                    let next_bg = (
+                        params.mask_dilation_px,
+                        params.protect_lines,
+                        params.grain_seed,
+                    );
+                    if next_bg != prev_bg {
+                        // M2: Regenerate live repaired background ONLY when background-affecting repair settings change!
+                        events.push(CanvasEvent::RequestCleanSurfaceWithScanParams {
+                            block_id: bid,
+                            params,
+                        });
+                    }
                 }
             }
         }

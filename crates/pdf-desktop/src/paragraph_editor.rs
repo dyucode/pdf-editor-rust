@@ -5,10 +5,10 @@ use std::ops::Range;
 use eframe::egui;
 use pdf_core::document::{
     BlockContent, BlockEngineKind, BlockId, ColorRgba, DocumentSession, RevisionId, RichSpan,
-    ScanRepairParams, SourceAnchor, TextAlignment,
+    ScanRepairParams, SourceAnchor, SynthesizedScanPatch, TextAlignment,
 };
 use pdf_core::geometry::{PagePoint, PageViewportTransform, ParagraphGeometry, RectPt};
-use pdf_core::scan::{clamp_paragraph_raster_dpi, rasterize_layout_with_scale};
+use pdf_core::scan::{clamp_paragraph_raster_dpi, rasterize_layout_with_optics};
 use pdf_core::typography::{
     fit_paragraph_font_scale, resolve_paragraph_layout, CaretAffinity, CaretNavigator, CaretStop,
     FontCatalog, FontMatchResult, ParagraphLayout, ParagraphLayoutMode,
@@ -52,6 +52,7 @@ struct DraftUndoSnapshot {
     auto_shrink: bool,
     geometry: ParagraphGeometry,
     scan_params: ScanRepairParams,
+    synthesized_patch: Option<SynthesizedScanPatch>,
     caret_byte: usize,
     caret_affinity: CaretAffinity,
     selection_anchor_byte: Option<usize>,
@@ -78,6 +79,7 @@ pub struct ParagraphEditingSession {
     pub draft_geometry: ParagraphGeometry,
     pub original_page_bounds: RectPt,
     pub draft_scan_params: ScanRepairParams,
+    pub draft_synthesized_patch: Option<SynthesizedScanPatch>,
     pub ocr_confidence: Option<f32>,
     pub font_match: Option<FontMatchResult>,
     pub pending_ime_transition: Option<PendingImeTransition>,
@@ -114,6 +116,7 @@ impl Default for ParagraphEditingSession {
             draft_geometry: ParagraphGeometry::from_page_rect(RectPt::new(0.0, 0.0, 120.0, 24.0)),
             original_page_bounds: RectPt::new(0.0, 0.0, 120.0, 24.0),
             draft_scan_params: ScanRepairParams::default(),
+            draft_synthesized_patch: None,
             ocr_confidence: None,
             font_match: None,
             pending_ime_transition: None,
@@ -168,6 +171,7 @@ impl ParagraphEditingSession {
         self.draft_geometry = ParagraphGeometry::from_page_rect(rect);
         self.original_page_bounds = rect;
         self.draft_scan_params = ScanRepairParams::default();
+        self.draft_synthesized_patch = None;
         self.ocr_confidence = None;
         self.font_match = Some(matched);
         self.pending_ime_transition = None;
@@ -279,6 +283,7 @@ impl ParagraphEditingSession {
         self.draft_geometry = blk.geometry;
         self.original_page_bounds = blk.geometry.page_bounds();
         self.draft_scan_params = blk.scan_params;
+        self.draft_synthesized_patch = blk.active_synthesized_patch().cloned();
         self.ocr_confidence = ocr_conf;
         self.font_match = Some(matched);
         self.pending_ime_transition = None;
@@ -361,6 +366,19 @@ impl ParagraphEditingSession {
         self.cached_plain_text.get(r)
     }
 
+    pub fn active_draft_synthesized_patch(&self) -> Option<&SynthesizedScanPatch> {
+        let p = self.draft_synthesized_patch.as_ref()?;
+        if !self.cached_plain_text.is_empty() && p.for_plain_text == self.cached_plain_text {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    pub fn invalidate_preview_texture(&mut self) {
+        self.preview_tex = None;
+    }
+
     fn capture_snapshot(&self) -> DraftUndoSnapshot {
         DraftUndoSnapshot {
             spans: self.draft_spans.clone(),
@@ -369,6 +387,7 @@ impl ParagraphEditingSession {
             auto_shrink: self.draft_auto_shrink,
             geometry: self.draft_geometry,
             scan_params: self.draft_scan_params,
+            synthesized_patch: self.draft_synthesized_patch.clone(),
             caret_byte: self.caret_byte,
             caret_affinity: self.caret_affinity,
             selection_anchor_byte: self.selection_anchor_byte,
@@ -383,6 +402,7 @@ impl ParagraphEditingSession {
         self.draft_auto_shrink = snap.auto_shrink;
         self.draft_geometry = snap.geometry;
         self.draft_scan_params = snap.scan_params;
+        self.draft_synthesized_patch = snap.synthesized_patch;
         self.layout_mode = snap.layout_mode;
         self.preview_tex = None;
         self.rebuild_layout(catalog);
@@ -478,6 +498,7 @@ impl ParagraphEditingSession {
         self.draft_as_block_content() != blk.current
             || self.draft_geometry != blk.geometry
             || self.draft_scan_params != blk.scan_params
+            || self.active_draft_synthesized_patch() != blk.active_synthesized_patch()
     }
 
     fn template_span_at_byte(&self, byte_offset: usize) -> RichSpan {
@@ -567,6 +588,7 @@ impl ParagraphEditingSession {
             new_spans.push(style_for_insert);
         }
         self.draft_spans = new_spans;
+        self.draft_synthesized_patch = None;
     }
 
     fn apply_span_style_transform<F>(&mut self, mut f: F, catalog: &mut FontCatalog)
@@ -574,6 +596,7 @@ impl ParagraphEditingSession {
         F: FnMut(&mut RichSpan),
     {
         self.push_undo_checkpoint(None);
+        self.draft_synthesized_patch = None;
         if let Some(sel) = self.selected_byte_range() {
             // Selection-scoped formatting: split spans at `sel.start` and `sel.end`, mutate strictly inside `sel`!
             let mut out: Vec<RichSpan> = Vec::new();
@@ -665,6 +688,7 @@ impl ParagraphEditingSession {
                 self.preview_tex = None;
                 None
             }
+            ToolbarAction::TriggerAiFontSynthesis | ToolbarAction::OpenAiFontSettings => None,
             ToolbarAction::EraseScanBackgroundOnly => {
                 if self.provisional_insert_page.is_some() {
                     self.cancel_draft();
@@ -1161,6 +1185,7 @@ impl ParagraphEditingSession {
         self.ime.clear();
         self.pending_ime_transition = None;
         self.source_original_quads = None;
+        self.draft_synthesized_patch = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.preview_tex = None;
@@ -1197,8 +1222,19 @@ impl ParagraphEditingSession {
         let new_content = self.draft_as_block_content();
         let geom = self.draft_geometry;
         let scan = Some(self.draft_scan_params);
+        let synth = self.active_draft_synthesized_patch().cloned();
         self.cancel_draft();
-        doc.commit_block_edit(id, new_content, geom, scan)
+        let mut rev = doc.commit_block_edit(id, new_content, geom, scan);
+        if doc
+            .block(id)
+            .and_then(|b| b.active_synthesized_patch().cloned())
+            != synth
+        {
+            if let Some(r2) = doc.commit_block_synthesized_patch(id, synth) {
+                rev = Some(r2);
+            }
+        }
+        rev
     }
 
     pub fn click_empty_canvas(&mut self, doc: &mut DocumentSession) -> Option<RevisionId> {
@@ -1297,11 +1333,51 @@ impl ParagraphEditingSession {
             }
         }
 
-        let can_paint_glyphs = (self.should_paint_replacement_glyphs()
+        let has_active_ai_patch = self.active_draft_synthesized_patch().is_some();
+        let can_paint_glyphs = ((self.should_paint_replacement_glyphs() || has_active_ai_patch)
             && (layer2_surface_painted || self.provisional_insert_page.is_some()))
             || use_provisional_backdrop;
         if can_paint_glyphs {
-            if let Some(layout) = &self.cached_layout {
+            if let Some(ai_patch) = self.active_draft_synthesized_patch().cloned() {
+                let mut hasher = DefaultHasher::new();
+                0xA1F0_7759u64.hash(&mut hasher);
+                ai_patch.for_plain_text.hash(&mut hasher);
+                ai_patch.width.hash(&mut hasher);
+                ai_patch.height.hash(&mut hasher);
+                ai_patch.provider_label.hash(&mut hasher);
+                let key_hash = hasher.finish();
+                let needs_upload = self
+                    .preview_tex
+                    .as_ref()
+                    .map(|(h, _, _)| *h != key_hash)
+                    .unwrap_or(true);
+                if needs_upload
+                    && ai_patch.width > 0
+                    && ai_patch.height > 0
+                    && ai_patch.rgba_pixels.len()
+                        >= (ai_patch.width as usize * ai_patch.height as usize * 4)
+                {
+                    let size = [ai_patch.width as usize, ai_patch.height as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        size,
+                        &ai_patch.rgba_pixels[..size[0] * size[1] * 4],
+                    );
+                    let handle = ui.ctx().load_texture(
+                        "paragraph_ai_synth_patch",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.preview_tex = Some((key_hash, 1.0, handle));
+                }
+                if let Some((_, _, tex)) = &self.preview_tex {
+                    painter.image(
+                        tex.id(),
+                        frame_screen,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+            } else if let Some(layout) = &self.cached_layout {
                 let ppp = ui.ctx().pixels_per_point() as f64;
                 let reported_max = ui.input(|i| i.max_texture_side as u32);
                 let max_tex_side = if reported_max == 0 {
@@ -1311,18 +1387,22 @@ impl ParagraphEditingSession {
                 };
                 let raw_dpi = (72.0 * xform.zoom * ppp).clamp(72.0, 360.0);
                 let eff_dpi = clamp_paragraph_raster_dpi(layout, raw_dpi, max_tex_side);
-                let realism = if self.engine == BlockEngineKind::ScannedImage {
-                    self.draft_scan_params.scan_realism
-                } else {
-                    0.0
-                };
+                let mut render_params = self.draft_scan_params;
+                if self.engine != BlockEngineKind::ScannedImage {
+                    render_params.scan_realism = 0.0;
+                    render_params.stroke_weight_delta = 0.0;
+                    render_params.horiz_scale_pct = 100.0;
+                    render_params.prefer_same_page_glyphs = false;
+                }
 
                 let mut hasher = DefaultHasher::new();
                 self.layout_generation.hash(&mut hasher);
                 ((eff_dpi * 4.0).round() as u32).hash(&mut hasher);
                 max_tex_side.hash(&mut hasher);
-                ((realism * 100.0).round() as u32).hash(&mut hasher);
-                self.draft_scan_params.grain_seed.hash(&mut hasher);
+                ((render_params.scan_realism * 100.0).round() as i32).hash(&mut hasher);
+                ((render_params.stroke_weight_delta * 100.0).round() as i32).hash(&mut hasher);
+                ((render_params.horiz_scale_pct * 10.0).round() as i32).hash(&mut hasher);
+                render_params.grain_seed.hash(&mut hasher);
                 let key_hash = hasher.finish();
 
                 let needs_regen = self
@@ -1331,13 +1411,13 @@ impl ParagraphEditingSession {
                     .map(|(h, _, _)| *h != key_hash)
                     .unwrap_or(true);
                 if needs_regen {
-                    let raster = rasterize_layout_with_scale(
+                    let raster = rasterize_layout_with_optics(
                         catalog,
                         layout,
                         eff_dpi,
-                        realism,
-                        self.draft_scan_params.grain_seed,
+                        &render_params,
                         max_tex_side,
+                        None,
                     );
                     let size = [raster.image.width() as usize, raster.image.height() as usize];
                     let color_img =

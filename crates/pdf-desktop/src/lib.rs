@@ -1,3 +1,4 @@
+pub mod ai_font_synth;
 pub mod app;
 pub mod canvas;
 pub mod commands;

@@ -70,6 +70,7 @@ pub struct CanvasRenderContext<'a> {
     pub original_page_tex: Option<&'a egui::TextureHandle>,
     pub active_clean_tex: Option<(BlockId, &'a egui::TextureHandle)>,
     pub prewarmed_clean_tex: Option<(BlockId, &'a egui::TextureHandle)>,
+    pub page_glyph_atlas: Option<&'a pdf_core::scan::PageGlyphAtlas>,
     pub ai_provider_badge: &'a str,
     pub ai_synth_inflight: bool,
     pub state: &'a mut CanvasUiState,
@@ -568,6 +569,7 @@ pub fn render_document_canvas(
                 c.catalog,
                 c.tokens,
                 painted_clean_surface,
+                c.page_glyph_atlas,
             );
         }
         return events;
@@ -812,6 +814,7 @@ pub fn render_document_canvas(
             c.catalog,
             c.tokens,
             painted_clean_surface,
+            c.page_glyph_atlas,
         );
 
         let handles = compute_adaptive_handles(frame_screen, c.editor.actively_typing);

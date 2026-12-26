@@ -58,6 +58,25 @@ pub fn shape_paragraph(
     line_height_factor: f64,
     alignment: TextAlignment,
 ) -> ParagraphLayout {
+    shape_paragraph_with_horiz_scale(
+        catalog,
+        spans,
+        local_bounds,
+        line_height_factor,
+        alignment,
+        100.0,
+    )
+}
+
+pub fn shape_paragraph_with_horiz_scale(
+    catalog: &mut FontCatalog,
+    spans: &[RichSpan],
+    local_bounds: RectPt,
+    line_height_factor: f64,
+    alignment: TextAlignment,
+    horiz_scale_pct: f32,
+) -> ParagraphLayout {
+    let h_factor = (horiz_scale_pct as f64 / 100.0).clamp(0.75, 1.30);
     let box_w = local_bounds.width().max(12.0);
     let box_h = local_bounds.height().max(8.0);
 
@@ -86,6 +105,7 @@ pub fn shape_paragraph(
             }],
             overflow: None,
             missing_characters: Vec::new(),
+            horiz_scale_applied: h_factor,
         };
     }
 
@@ -139,6 +159,7 @@ pub fn shape_paragraph(
             }],
             overflow: None,
             missing_characters,
+            horiz_scale_applied: h_factor,
         };
     }
 
@@ -223,9 +244,9 @@ pub fn shape_paragraph(
                 resolved_pieces.push(ClusterGlyphPiece {
                     face_key: fe.key,
                     orig_gid: g.glyph_id,
-                    x_offset_pt: (g.x_offset * g.font_size) as f64,
+                    x_offset_pt: (g.x_offset * g.font_size) as f64 * h_factor,
                     y_offset_pt: (g.y_offset * g.font_size) as f64,
-                    advance_pt: g.w as f64,
+                    advance_pt: (g.w as f64) * h_factor,
                     font_size_pt: sp.font_size_pt,
                     color: sp.color,
                     syn_bold: sp.bold && !fe.bold,
@@ -243,7 +264,7 @@ pub fn shape_paragraph(
                             orig_gid: vgid,
                             x_offset_pt: 0.0,
                             y_offset_pt: 0.0,
-                            advance_pt: adv_em * sp.font_size_pt,
+                            advance_pt: adv_em * sp.font_size_pt * h_factor,
                             font_size_pt: sp.font_size_pt,
                             color: sp.color,
                             syn_bold: sp.bold && !fbold,
@@ -550,6 +571,7 @@ pub fn shape_paragraph(
         carets,
         overflow,
         missing_characters,
+        horiz_scale_applied: h_factor,
     }
 }
 
@@ -561,8 +583,35 @@ pub fn fit_paragraph_font_scale(
     alignment: TextAlignment,
     min_scale: f64,
 ) -> (f64, ParagraphLayout) {
+    fit_paragraph_font_scale_with_horiz_scale(
+        catalog,
+        spans,
+        local_bounds,
+        line_height_factor,
+        alignment,
+        min_scale,
+        100.0,
+    )
+}
+
+pub fn fit_paragraph_font_scale_with_horiz_scale(
+    catalog: &mut FontCatalog,
+    spans: &[RichSpan],
+    local_bounds: RectPt,
+    line_height_factor: f64,
+    alignment: TextAlignment,
+    min_scale: f64,
+    horiz_scale_pct: f32,
+) -> (f64, ParagraphLayout) {
     let floor = min_scale.clamp(0.40, 1.0);
-    let initial = shape_paragraph(catalog, spans, local_bounds, line_height_factor, alignment);
+    let initial = shape_paragraph_with_horiz_scale(
+        catalog,
+        spans,
+        local_bounds,
+        line_height_factor,
+        alignment,
+        horiz_scale_pct,
+    );
     if initial.overflow.is_none() {
         return (1.0, initial);
     }
@@ -581,22 +630,24 @@ pub fn fit_paragraph_font_scale(
     let mut lo = floor;
     let mut hi = 1.0;
     let mut best_scale = floor;
-    let mut best_layout = shape_paragraph(
+    let mut best_layout = shape_paragraph_with_horiz_scale(
         catalog,
         &scale_spans(floor),
         local_bounds,
         line_height_factor,
         alignment,
+        horiz_scale_pct,
     );
 
     for _ in 0..10 {
         let mid = 0.5 * (lo + hi);
-        let cand = shape_paragraph(
+        let cand = shape_paragraph_with_horiz_scale(
             catalog,
             &scale_spans(mid),
             local_bounds,
             line_height_factor,
             alignment,
+            horiz_scale_pct,
         );
         if cand.overflow.is_none() {
             best_scale = mid;
@@ -618,17 +669,45 @@ pub fn resolve_paragraph_layout(
     alignment: TextAlignment,
     auto_shrink: bool,
 ) -> ParagraphLayout {
+    resolve_paragraph_layout_with_horiz_scale(
+        catalog,
+        spans,
+        local_bounds,
+        line_height_factor,
+        alignment,
+        auto_shrink,
+        100.0,
+    )
+}
+
+pub fn resolve_paragraph_layout_with_horiz_scale(
+    catalog: &mut FontCatalog,
+    spans: &[RichSpan],
+    local_bounds: RectPt,
+    line_height_factor: f64,
+    alignment: TextAlignment,
+    auto_shrink: bool,
+    horiz_scale_pct: f32,
+) -> ParagraphLayout {
     if auto_shrink {
-        fit_paragraph_font_scale(
+        fit_paragraph_font_scale_with_horiz_scale(
             catalog,
             spans,
             local_bounds,
             line_height_factor,
             alignment,
             0.65,
+            horiz_scale_pct,
         )
         .1
     } else {
-        shape_paragraph(catalog, spans, local_bounds, line_height_factor, alignment)
+        shape_paragraph_with_horiz_scale(
+            catalog,
+            spans,
+            local_bounds,
+            line_height_factor,
+            alignment,
+            horiz_scale_pct,
+        )
     }
 }

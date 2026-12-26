@@ -74,6 +74,7 @@ pub struct ParagraphLayout {
     pub carets: Vec<CaretStop>,
     pub overflow: Option<OverflowInfo>,
     pub missing_characters: Vec<char>,
+    pub horiz_scale_applied: f64,
 }
 
 impl ParagraphLayout {
@@ -221,6 +222,7 @@ impl ParagraphLayout {
             carets,
             overflow: None,
             missing_characters: Vec::new(),
+            horiz_scale_applied: 1.0,
         })
     }
 }

@@ -96,6 +96,9 @@ enum AsyncPngExportMessage {
 enum AsyncAiSynthMessage {
     Completed {
         doc_id: DocumentId,
+        request_gen: u64,
+        expected_revision: RevisionId,
+        expected_block_version: u64,
         block_id: BlockId,
         expected_plain_text: String,
         result: Result<SynthesizedScanPatch, String>,
@@ -197,6 +200,8 @@ pub struct PdfEditorApp {
     ai_tx: Sender<AsyncAiSynthMessage>,
     ai_rx: Receiver<AsyncAiSynthMessage>,
     pub inflight_ai_synth: Arc<AtomicUsize>,
+    ai_synth_generation: u64,
+    cached_page_glyph_atlas: Option<((DocumentId, u32, usize), pdf_core::scan::PageGlyphAtlas)>,
 
     scheduler: Option<PriorityScheduler>,
     generation: u64,
@@ -274,6 +279,8 @@ impl PdfEditorApp {
             ai_tx,
             ai_rx,
             inflight_ai_synth: Arc::new(AtomicUsize::new(0)),
+            ai_synth_generation: 0,
+            cached_page_glyph_atlas: None,
             scheduler: None,
             generation: 1,
             failed_render_keys: HashSet::new(),
@@ -1085,46 +1092,60 @@ impl PdfEditorApp {
             match ai_msg {
                 AsyncAiSynthMessage::Completed {
                     doc_id,
+                    request_gen,
+                    expected_revision,
+                    expected_block_version,
                     block_id,
                     expected_plain_text,
                     result,
-                } => match result {
-                    Ok(patch) => {
-                        let doc_matches = self
-                            .session
-                            .as_ref()
-                            .is_some_and(|s| s.doc_id == doc_id);
-                        let text_still_matches = if self.editor.active_block == Some(block_id) {
-                            self.editor.draft_plain_text() == expected_plain_text
-                        } else {
-                            self.session
-                                .as_ref()
-                                .and_then(|s| s.block(block_id))
-                                .is_some_and(|b| b.current.plain_text() == expected_plain_text)
-                        };
-                        if !doc_matches || !text_still_matches {
-                            self.status_banner = Some(
-                                "AI 字体复现已完成，但当前文本已被继续修改，已忽略旧版贴图结果".into(),
-                            );
-                            continue;
+                } => {
+                    let same_doc = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.doc_id == doc_id);
+                    let rev_and_block_match = self.session.as_ref().is_some_and(|s| {
+                        s.doc_id == doc_id
+                            && s.current_revision() == expected_revision
+                            && s.block(block_id).is_some_and(|b| {
+                                b.version == expected_block_version
+                                    && b.current.plain_text() == expected_plain_text
+                            })
+                            && (self.editor.active_block != Some(block_id)
+                                || (!self.editor.has_uncommitted_mutation(s)
+                                    && self.editor.draft_plain_text() == expected_plain_text))
+                    });
+                    let is_current = request_gen == self.ai_synth_generation && rev_and_block_match;
+
+                    match result {
+                        Ok(patch) => {
+                            if !is_current {
+                                if same_doc {
+                                    self.status_banner = Some(
+                                        "AI 字体复现已完成，但当前文本或排版已被修改/撤销，已安全忽略旧版贴图结果".into(),
+                                    );
+                                }
+                                continue;
+                            }
+                            let provider_lbl = patch.provider_label.clone();
+                            if let Some(sess) = &mut self.session {
+                                sess.commit_block_synthesized_patch(block_id, Some(patch.clone()));
+                            }
+                            if self.editor.active_block == Some(block_id) {
+                                self.editor.draft_synthesized_patch = Some(patch);
+                                self.editor.invalidate_preview_texture();
+                            }
+                            self.on_revision_changed();
+                            self.status_banner = Some(format!(
+                                "✓ 已通过 {provider_lbl} 复现原扫描件字体风格（按 Ctrl+Z 可撤销，再次修改文字将自动恢复普通排版）"
+                            ));
                         }
-                        let provider_lbl = patch.provider_label.clone();
-                        if let Some(sess) = &mut self.session {
-                            sess.commit_block_synthesized_patch(block_id, Some(patch.clone()));
+                        Err(err) => {
+                            if same_doc && request_gen == self.ai_synth_generation {
+                                self.status_banner = Some(format!("⚠ AI 字体复现失败：{err}"));
+                            }
                         }
-                        if self.editor.active_block == Some(block_id) {
-                            self.editor.draft_synthesized_patch = Some(patch);
-                            self.editor.invalidate_preview_texture();
-                        }
-                        self.on_revision_changed();
-                        self.status_banner = Some(format!(
-                            "✓ 已通过 {provider_lbl} 复现原扫描件字体风格（按 Ctrl+Z 可撤销，再次修改文字将自动恢复普通排版）"
-                        ));
                     }
-                    Err(err) => {
-                        self.status_banner = Some(format!("⚠ AI 字体复现失败：{err}"));
-                    }
-                },
+                }
             }
         }
 
@@ -1428,6 +1449,7 @@ impl PdfEditorApp {
     }
 
     fn on_revision_changed(&mut self) {
+        self.ai_synth_generation = self.ai_synth_generation.wrapping_add(1);
         self.active_clean_surface = None;
         self.prewarmed_clean_surface = None;
         self.canvas_state.prewarmed_block = None;
@@ -1638,6 +1660,12 @@ impl PdfEditorApp {
         let Some(sess_snapshot) = self.session.clone() else {
             return;
         };
+        let Some(expected_block_version) = sess_snapshot.block(block_id).map(|b| b.version) else {
+            return;
+        };
+        let expected_revision = sess_snapshot.current_revision();
+        self.ai_synth_generation = self.ai_synth_generation.wrapping_add(1);
+        let request_gen = self.ai_synth_generation;
         let doc_id = sess_snapshot.doc_id;
         let cfg = self.prefs.ai_font_provider.clone();
         let badge = cfg.kind.short_badge();
@@ -1674,6 +1702,9 @@ impl PdfEditorApp {
             });
             let _ = tx.send(AsyncAiSynthMessage::Completed {
                 doc_id,
+                request_gen,
+                expected_revision,
+                expected_block_version,
                 block_id,
                 expected_plain_text: target_text,
                 result: res,
@@ -2895,6 +2926,10 @@ impl PdfEditorApp {
                         );
 
                         if self.prefs.ai_font_provider.kind == AiFontProviderKind::LocalHttp {
+                            ui.checkbox(
+                                &mut self.prefs.ai_font_provider.allow_lan_local_http,
+                                "允许连接局域网推理节点（默认仅允许本机 127.0.0.1 / localhost）",
+                            );
                             ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(
@@ -3116,9 +3151,48 @@ impl PdfEditorApp {
                         })
                         .map(|(id, t)| (id.block_id, t));
 
+                    if self.editor.is_active()
+                        && self.editor.engine == BlockEngineKind::ScannedImage
+                        && self.editor.draft_scan_params.prefer_same_page_glyphs
+                        && self.editor.page_index == self.current_page
+                    {
+                        if let Some(sess) = &self.session {
+                            let all_blks = sess.blocks_on_page(self.current_page);
+                            let cache_key = (sess.doc_id, self.current_page, all_blks.len());
+                            let hit = self
+                                .cached_page_glyph_atlas
+                                .as_ref()
+                                .is_some_and(|(k, _)| *k == cache_key);
+                            if !hit {
+                                let (pw_pt, ph_pt) =
+                                    ViewportState::display_dimensions_pt(box_spec);
+                                if let Ok(bmp) =
+                                    pdf_core::rendering::PageRenderer::render_full_page_pdf_bytes(
+                                        &sess.source_bytes,
+                                        self.current_page,
+                                        200.0,
+                                    )
+                                {
+                                    let rgb = bmp.to_rgb_image();
+                                    let atlas = pdf_core::scan::PageGlyphAtlas::extract_from_page(
+                                        &rgb,
+                                        pw_pt,
+                                        ph_pt,
+                                        &all_blks,
+                                    );
+                                    self.cached_page_glyph_atlas = Some((cache_key, atlas));
+                                }
+                            }
+                        }
+                    }
+
                     let input_blocked = self.has_blocking_modal();
                     let ai_badge = self.prefs.ai_font_provider.kind.short_badge();
                     let ai_inflight = self.inflight_ai_synth.load(Ordering::SeqCst) > 0;
+                    let page_atlas_ref = self.cached_page_glyph_atlas.as_ref().and_then(|(k, a)| {
+                        let cur_doc = self.session.as_ref().map(|s| s.doc_id);
+                        (Some(k.0) == cur_doc && k.1 == self.current_page).then_some(a)
+                    });
                     let canvas_events = {
                         let sess_mut = self.session.as_mut().unwrap();
                         let mut cctx = CanvasRenderContext {
@@ -3135,6 +3209,7 @@ impl PdfEditorApp {
                             original_page_tex: orig_tex,
                             active_clean_tex,
                             prewarmed_clean_tex,
+                            page_glyph_atlas: page_atlas_ref,
                             ai_provider_badge: ai_badge,
                             ai_synth_inflight: ai_inflight,
                             state: &mut self.canvas_state,
@@ -4331,8 +4406,19 @@ mod tests {
         app.editor
             .handle_text_insert("【后续又改了新字】", 2.0, &mut app.catalog);
         let doc_id = app.session.as_ref().unwrap().doc_id;
+        let cur_rev_for_stale = app.session.as_ref().unwrap().current_revision();
+        let cur_ver_for_stale = app
+            .session
+            .as_ref()
+            .unwrap()
+            .block(native_bid)
+            .unwrap()
+            .version;
         let _ = app.ai_tx.send(AsyncAiSynthMessage::Completed {
             doc_id,
+            request_gen: app.ai_synth_generation,
+            expected_revision: cur_rev_for_stale,
+            expected_block_version: cur_ver_for_stale,
             block_id: native_bid,
             expected_plain_text: "旧版已被覆盖的文本".into(),
             result: Ok(SynthesizedScanPatch {
@@ -4355,6 +4441,152 @@ mod tests {
                     .synthesized_patch
                     .is_none(),
             "Stale AI synthesis completion overwrote block after user changed text!"
+        );
+
+        // 5. M1, M2 & M3 Codex Review Regressions:
+        //    - M2: Adjusting foreground optical scan params clears active draft AI patch
+        //    - M3: Formatting an AI-patched block commits in strictly ONE atomic revision (not two)
+        //    - M1: Geometry-only Undo while AI synthesis is in-flight rejects stale patch & preserves Redo stack!
+        use pdf_core::document::{ColorRgba, RichSpan, TextAlignment};
+
+        let scan_rect = RectPt::new(50.0, 90.0, 210.0, 118.0);
+        let scan_geom = ParagraphGeometry::from_page_rect(scan_rect);
+        let scan_content = BlockContent::Text {
+            spans: vec![RichSpan {
+                text: "NV-2024-8891".into(),
+                font_family: "Arial".into(),
+                font_size_pt: 14.0,
+                color: ColorRgba::BLACK,
+                bold: false,
+                italic: false,
+            }],
+            line_height_factor: 1.25,
+            alignment: TextAlignment::Left,
+            auto_shrink: false,
+        };
+        let scan_bid = app
+            .session
+            .as_mut()
+            .unwrap()
+            .register_unedited_scan_region_block(EditableBlock {
+                id: BlockId(0),
+                engine: BlockEngineKind::ScannedImage,
+                capability: EditCapability::ScanEditable,
+                source: SourceAnchor::ScanRegion {
+                    page_index: 0,
+                    original_bounds: scan_rect,
+                    hidden_ocr_glyph_ids: vec![],
+                    ocr_confidence: 0.98,
+                },
+                original_content: scan_content.clone(),
+                original_geometry: scan_geom,
+                current: scan_content,
+                geometry: scan_geom,
+                scan_params: ScanRepairParams::default(),
+                synthesized_patch: None,
+                z_order: 0,
+                dirty: false,
+                version: 0,
+            });
+        let sample_patch = SynthesizedScanPatch {
+            for_plain_text: "NV-2024-8891".into(),
+            width: 24,
+            height: 10,
+            rgba_pixels: Arc::from(vec![220u8; 24 * 10 * 4].into_boxed_slice()),
+            provider_label: "LocalAI".into(),
+        };
+        app.session
+            .as_mut()
+            .unwrap()
+            .commit_block_synthesized_patch(scan_bid, Some(sample_patch.clone()));
+
+        // M2: Foreground optical adjustment (`stroke_weight_delta`) must clear `draft_synthesized_patch`!
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), scan_bid, &mut app.catalog);
+        assert!(app.editor.active_draft_synthesized_patch().is_some());
+        let mut opt_params = app.editor.draft_scan_params;
+        opt_params.stroke_weight_delta = 0.45;
+        app.editor.apply_toolbar_action(
+            crate::floating_toolbar::ToolbarAction::UpdateScanParams(opt_params),
+            app.session.as_mut().unwrap(),
+            &mut app.catalog,
+        );
+        assert!(
+            app.editor.active_draft_synthesized_patch().is_none(),
+            "M2 regression: foreground optical adjustment left AI bitmap active!"
+        );
+        app.editor.cancel_draft();
+
+        // M3: Changing font color on an AI-patched block and committing must create strictly ONE revision!
+        let rev_before_fmt = app.session.as_ref().unwrap().current_revision();
+        app.editor
+            .begin_editing(app.session.as_ref().unwrap(), scan_bid, &mut app.catalog);
+        app.editor.apply_toolbar_action(
+            crate::floating_toolbar::ToolbarAction::SetColor(ColorRgba::rgb(180, 25, 25)),
+            app.session.as_mut().unwrap(),
+            &mut app.catalog,
+        );
+        app.editor
+            .commit_to_document(app.session.as_mut().unwrap());
+        let rev_after_fmt = app.session.as_ref().unwrap().current_revision();
+        assert_eq!(
+            rev_after_fmt.0,
+            rev_before_fmt.0 + 1,
+            "M3 regression: formatting AI-patched block pushed {} revisions instead of 1!",
+            rev_after_fmt.0 - rev_before_fmt.0
+        );
+
+        // M1: Move geometry (plain text unchanged!) -> Undo -> stale AI completion arrives -> MUST reject & preserve Redo!
+        let moved_geom = ParagraphGeometry::from_page_rect(RectPt::new(80.0, 120.0, 240.0, 148.0));
+        let cur_content = app
+            .session
+            .as_ref()
+            .unwrap()
+            .block(scan_bid)
+            .unwrap()
+            .current
+            .clone();
+        app.session
+            .as_mut()
+            .unwrap()
+            .commit_block_edit(scan_bid, cur_content, moved_geom, None);
+        app.on_revision_changed();
+        let scan_doc_id = app.session.as_ref().unwrap().doc_id;
+        let pre_undo_gen = app.ai_synth_generation;
+        let pre_undo_rev = app.session.as_ref().unwrap().current_revision();
+        let pre_undo_ver = app
+            .session
+            .as_ref()
+            .unwrap()
+            .block(scan_bid)
+            .unwrap()
+            .version;
+        app.perform_undo();
+        assert!(app.session.as_ref().unwrap().can_redo());
+
+        let _ = app.ai_tx.send(AsyncAiSynthMessage::Completed {
+            doc_id: scan_doc_id,
+            request_gen: pre_undo_gen,
+            expected_revision: pre_undo_rev,
+            expected_block_version: pre_undo_ver,
+            block_id: scan_bid,
+            expected_plain_text: "NV-2024-8891".into(),
+            result: Ok(sample_patch),
+        });
+        app.poll_worker_results(&ctx);
+        assert!(
+            app.session.as_ref().unwrap().can_redo(),
+            "M1 regression: stale AI synthesis completion after geometry Undo truncated Redo history!"
+        );
+        assert!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .block(scan_bid)
+                .unwrap()
+                .synthesized_patch
+                .is_none(),
+            "M1 regression: stale AI synthesis completion attached patch to undone revision!"
         );
     }
 }

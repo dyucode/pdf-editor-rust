@@ -166,14 +166,16 @@ pub fn materialize_revision_for_page(
                         alignment,
                         auto_shrink,
                     } => {
-                        let resolved = resolve_paragraph_layout(
-                            catalog,
-                            spans,
-                            blk.geometry.local_bounds,
-                            *line_height_factor,
-                            *alignment,
-                            *auto_shrink,
-                        );
+                        let resolved =
+                            crate::typography::resolve_paragraph_layout_with_horiz_scale(
+                                catalog,
+                                spans,
+                                blk.geometry.local_bounds,
+                                *line_height_factor,
+                                *alignment,
+                                *auto_shrink,
+                                blk.scan_params.horiz_scale_pct,
+                            );
                         if !resolved.missing_characters.is_empty()
                             && blk.active_synthesized_patch().is_none()
                         {

@@ -131,10 +131,33 @@ pub fn rasterize_layout_with_optics(
     let safe_dpi = clamp_paragraph_raster_dpi(layout, dpi, side_limit);
     let mut scale = (safe_dpi / 72.0).max(1e-6);
     let h_factor = (params.horiz_scale_pct / 100.0).clamp(0.75, 1.30) as f64;
+    let pos_h_factor = h_factor / layout.horiz_scale_applied.clamp(0.75, 1.30);
+    let box_w = layout.bounds_local.width().max(1.0);
+    let line_anchors: Vec<f64> = layout
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(li, l)| {
+            let min_x = layout
+                .glyphs
+                .iter()
+                .filter(|g| g.line_index == li)
+                .map(|g| g.x_pt)
+                .fold(f64::INFINITY, f64::min);
+            if !min_x.is_finite() || min_x <= 0.75 {
+                0.0
+            } else if (box_w - (min_x + l.width_pt)).abs() <= 1.25 {
+                box_w
+            } else {
+                0.5 * box_w
+            }
+        })
+        .collect();
+
     let req_w = layout
         .lines
         .iter()
-        .map(|l| l.width_pt * h_factor.max(1.0))
+        .map(|l| l.width_pt * pos_h_factor.max(1.0))
         .fold(layout.bounds_local.width(), f64::max)
         .max(1.0);
     let req_h = layout
@@ -166,6 +189,11 @@ pub fn rasterize_layout_with_optics(
     let mut swash = SwashCache::new();
 
     for glyph in &layout.glyphs {
+        let anchor_x = line_anchors.get(glyph.line_index).copied().unwrap_or(0.0);
+        let eff_glyph_x_pt =
+            (anchor_x + (glyph.x_pt - anchor_x) * pos_h_factor + glyph.x_offset_pt * pos_h_factor)
+                .max(0.0);
+
         // Tier 1C: Same-page authentic scanned character reuse (`真字拼贴`) when enabled & matched!
         if params.prefer_same_page_glyphs && glyph.is_cluster_start && glyph.cluster_glyph_count == 1
         {
@@ -182,7 +210,7 @@ pub fn rasterize_layout_with_optics(
                     let bot_y =
                         base_y - (nom_h_px * tpl.rel_bottom_lift as f64).round() as i32;
                     let top_y = bot_y - dst_h;
-                    let left_x = ((glyph.x_pt + glyph.x_offset_pt) * scale).round() as i32;
+                    let left_x = (eff_glyph_x_pt * scale).round() as i32;
 
                     for row in 0..dst_h {
                         let py = top_y + row;
@@ -231,7 +259,7 @@ pub fn rasterize_layout_with_optics(
             flags |= CacheKeyFlags::FAKE_ITALIC;
         }
 
-        let gx = ((glyph.x_pt + glyph.x_offset_pt) * scale) as f32;
+        let gx = (eff_glyph_x_pt * scale) as f32;
         let gy = ((glyph.baseline_y_pt - glyph.y_offset_pt) * scale) as f32;
         let (ckey, bin_x, bin_y) = CacheKey::new(
             fontdb_id,
@@ -439,6 +467,42 @@ fn sample_bilinear_premul_rgba(img: &RgbaImage, u: f64, v: f64) -> (f32, f32, f3
     )
 }
 
+/// Returns an `RgbaImage` for `patch`, applying smooth 4-pixel edge alpha feathering when the
+/// patch is fully opaque so live `ParagraphEditor` preview and PDF export match pixel-for-pixel (fixes M4).
+pub fn feather_synthesized_patch_rgba(patch: &SynthesizedScanPatch) -> Option<RgbaImage> {
+    if patch.width == 0
+        || patch.height == 0
+        || patch.rgba_pixels.len() < (patch.width as usize).saturating_mul(patch.height as usize).saturating_mul(4)
+    {
+        return None;
+    }
+    let byte_len = (patch.width as usize) * (patch.height as usize) * 4;
+    let mut img = RgbaImage::from_raw(patch.width, patch.height, patch.rgba_pixels[..byte_len].to_vec())?;
+    let is_fully_opaque = img.pixels().all(|p| p.0[3] >= 250);
+    if is_fully_opaque && patch.width >= 4 && patch.height >= 4 {
+        let feather = 4.0f32
+            .min(patch.width as f32 * 0.25)
+            .min(patch.height as f32 * 0.25)
+            .max(1.0);
+        let w = patch.width;
+        let h = patch.height;
+        for y in 0..h {
+            let dy = (y as f32 + 0.5).min(h as f32 - (y as f32 + 0.5));
+            let wy = (dy / feather).clamp(0.0, 1.0);
+            for x in 0..w {
+                let dx = (x as f32 + 0.5).min(w as f32 - (x as f32 + 0.5));
+                let wx = (dx / feather).clamp(0.0, 1.0);
+                let factor = wx * wy;
+                if factor < 0.999 {
+                    let p = img.get_pixel_mut(x, y);
+                    p.0[3] = (p.0[3] as f32 * factor).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    Some(img)
+}
+
 fn blend_synthesized_patch_onto_rgb(
     working: &mut RgbImage,
     patch: &SynthesizedScanPatch,
@@ -446,13 +510,9 @@ fn blend_synthesized_patch_onto_rgb(
     sx: f64,
     sy: f64,
 ) {
-    if patch.width == 0 || patch.height == 0 || patch.rgba_pixels.len() < (patch.width * patch.height * 4) as usize {
-        return;
-    }
-    let Some(patch_img) = RgbaImage::from_raw(patch.width, patch.height, patch.rgba_pixels.to_vec()) else {
+    let Some(patch_img) = feather_synthesized_patch_rgba(patch) else {
         return;
     };
-    let is_fully_opaque = patch_img.pixels().all(|p| p.0[3] >= 250);
     let (iw, ih) = (working.width(), working.height());
     let ox_f = dst_rect_pt.x0 * sx;
     let oy_f = dst_rect_pt.y0 * sy;
@@ -463,34 +523,20 @@ fn blend_synthesized_patch_onto_rgb(
     let dst_y0 = oy_f.floor().max(0.0) as u32;
     let dst_x1 = ((ox_f + dw_f).ceil().max(0.0) as u32).min(iw);
     let dst_y1 = ((oy_f + dh_f).ceil().max(0.0) as u32).min(ih);
-    let feather_px = 4.0f32;
 
     for py in dst_y0..dst_y1 {
         let ny = (py as f64 + 0.5 - oy_f) / dh_f;
         let sv = ny * patch.height as f64 - 0.5;
-        let dist_y = ((py as f64 - oy_f).min(oy_f + dh_f - py as f64)).max(0.0) as f32;
-        let wy = if is_fully_opaque {
-            (dist_y / feather_px).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
         for px in dst_x0..dst_x1 {
             let nx = (px as f64 + 0.5 - ox_f) / dw_f;
             let su = nx * patch.width as f64 - 0.5;
-            let dist_x = ((px as f64 - ox_f).min(ox_f + dw_f - px as f64)).max(0.0) as f32;
-            let wx = if is_fully_opaque {
-                (dist_x / feather_px).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
             let (pr, pg, pb, raw_a) = sample_bilinear_premul_rgba(&patch_img, su, sv);
-            let a = (raw_a * wx * wy).clamp(0.0, 1.0);
+            let a = raw_a.clamp(0.0, 1.0);
             if a > 0.003 {
-                let scale_a = if raw_a > 1e-5 { a / raw_a } else { 0.0 };
                 let dp = working.get_pixel(px, py).0;
-                let r = (dp[0] as f32 * (1.0 - a) + pr * scale_a).round().clamp(0.0, 255.0) as u8;
-                let g = (dp[1] as f32 * (1.0 - a) + pg * scale_a).round().clamp(0.0, 255.0) as u8;
-                let b = (dp[2] as f32 * (1.0 - a) + pb * scale_a).round().clamp(0.0, 255.0) as u8;
+                let r = (dp[0] as f32 * (1.0 - a) + pr).round().clamp(0.0, 255.0) as u8;
+                let g = (dp[1] as f32 * (1.0 - a) + pg).round().clamp(0.0, 255.0) as u8;
+                let b = (dp[2] as f32 * (1.0 - a) + pb).round().clamp(0.0, 255.0) as u8;
                 working.put_pixel(px, py, Rgb([r, g, b]));
             }
         }
@@ -715,10 +761,12 @@ fn painted_scan_block_page_bounds(
     let Some(lay) = layout_opt else {
         return base;
     };
+    let h_factor = (blk.scan_params.horiz_scale_pct / 100.0).clamp(0.75, 1.30) as f64;
+    let pos_h_factor = (h_factor / lay.horiz_scale_applied.clamp(0.75, 1.30)).max(1.0);
     let req_w = lay
         .lines
         .iter()
-        .map(|l| l.width_pt)
+        .map(|l| l.width_pt * pos_h_factor)
         .fold(lay.bounds_local.width(), f64::max);
     let req_h = lay
         .overflow

@@ -691,6 +691,7 @@ fn execute_job(
             // and multiline selections estimate font size from individual detected line boxes!
             let ocr = ocr_engine.as_ref().unwrap();
             let mut detected_line_heights_pt: Vec<f64> = Vec::new();
+            let mut best_single_line_fit: Option<(image::RgbImage, String)> = None;
             let ocr_outcome = if crop.height() > 42 {
                 match ocr.detect_and_recognize(&crop) {
                     Ok((lines, _)) if !lines.is_empty() => {
@@ -698,6 +699,37 @@ fn execute_job(
                             lines.iter().map(|l| l.confidence).sum::<f32>() / lines.len() as f32;
                         for l in &lines {
                             detected_line_heights_pt.push(l.pixel_rect.height() / sy.max(1e-4));
+                        }
+                        // M7: Fit font & optics on a matching single-line crop+text pair rather than
+                        // comparing 1 line of text against a combined multiline area!
+                        if let Some(best_line) = lines
+                            .iter()
+                            .filter(|l| !l.text.trim().is_empty())
+                            .max_by(|a, b| {
+                                a.confidence
+                                    .partial_cmp(&b.confidence)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                        {
+                            let lx0 = (best_line.pixel_rect.x0.floor().max(0.0) as u32)
+                                .min(crop.width().saturating_sub(1));
+                            let ly0 = (best_line.pixel_rect.y0.floor().max(0.0) as u32)
+                                .min(crop.height().saturating_sub(1));
+                            let lx1 = (best_line.pixel_rect.x1.ceil().max((lx0 + 1) as f64) as u32)
+                                .min(crop.width());
+                            let ly1 = (best_line.pixel_rect.y1.ceil().max((ly0 + 1) as f64) as u32)
+                                .min(crop.height());
+                            if lx1 > lx0 + 5 && ly1 > ly0 + 5 {
+                                let sub = image::GenericImageView::view(
+                                    &crop,
+                                    lx0,
+                                    ly0,
+                                    lx1 - lx0,
+                                    ly1 - ly0,
+                                )
+                                .to_image();
+                                best_single_line_fit = Some((sub, best_line.text.clone()));
+                            }
                         }
                         let joined = lines
                             .into_iter()
@@ -736,7 +768,12 @@ fn execute_job(
                 detected_line_heights_pt.push(single_h);
             }
             let est_fs = estimate_ocr_font_size_pt(clipped_rect.height(), &detected_line_heights_pt);
-            let fit = fit_scanned_font_and_optics(catalog, &crop, &recognized_text, &sample);
+            let fit = if let Some((ref line_img, ref line_txt)) = best_single_line_fit {
+                let line_sample = sample_deep_ink_and_paper(line_img);
+                fit_scanned_font_and_optics(catalog, line_img, line_txt, &line_sample)
+            } else {
+                fit_scanned_font_and_optics(catalog, &crop, &recognized_text, &sample)
+            };
             let content = BlockContent::Text {
                 spans: vec![RichSpan {
                     text: recognized_text,

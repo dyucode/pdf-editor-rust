@@ -1,9 +1,10 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use image::imageops::FilterType;
-use image::{GenericImageView, ImageFormat};
+use image::{GenericImageView, ImageFormat, ImageReader, Limits};
 use pdf_core::content::interpreter::extract_page_box_spec;
 use pdf_core::content::xobjects::resolve_page_object_id;
 use pdf_core::document::{BlockId, DocumentSession, ScanRepairParams, SourceAnchor};
@@ -50,6 +51,7 @@ pub struct AiFontProviderConfig {
     pub model_name: String,
     pub timeout_secs: u64,
     pub persist_api_key: bool,
+    pub allow_lan_local_http: bool,
 }
 
 impl Default for AiFontProviderConfig {
@@ -61,59 +63,37 @@ impl Default for AiFontProviderConfig {
             model_name: "fontdiffuser-v1".to_string(),
             timeout_secs: 90,
             persist_api_key: true,
+            allow_lan_local_http: false,
         }
     }
 }
 
 impl AiFontProviderConfig {
+    /// Resets endpoint, model, and credential state whenever switching to a different provider
+    /// kind so credentials or custom remote endpoints never leak across providers (fixes B2).
     pub fn apply_preset_if_switching(&mut self, new_kind: AiFontProviderKind) {
         if self.kind == new_kind {
             return;
         }
         self.kind = new_kind;
+        self.api_key.clear();
+        self.allow_lan_local_http = false;
         match new_kind {
-            AiFontProviderKind::Disabled => {}
+            AiFontProviderKind::Disabled => {
+                self.endpoint_url = "http://127.0.0.1:8090/v1/synthesize-font".to_string();
+                self.model_name = "fontdiffuser-v1".to_string();
+            }
             AiFontProviderKind::LocalHttp => {
-                if self.endpoint_url.is_empty()
-                    || self.endpoint_url.contains("openai.com")
-                    || self.endpoint_url.contains("googleapis.com")
-                {
-                    self.endpoint_url = "http://127.0.0.1:8090/v1/synthesize-font".to_string();
-                }
-                if self.model_name.is_empty()
-                    || self.model_name.starts_with("gpt-")
-                    || self.model_name.starts_with("gemini-")
-                {
-                    self.model_name = "fontdiffuser-v1".to_string();
-                }
+                self.endpoint_url = "http://127.0.0.1:8090/v1/synthesize-font".to_string();
+                self.model_name = "fontdiffuser-v1".to_string();
             }
             AiFontProviderKind::OpenAiCompatible => {
-                if self.endpoint_url.is_empty()
-                    || self.endpoint_url.contains("127.0.0.1:8090")
-                    || self.endpoint_url.contains("googleapis.com")
-                {
-                    self.endpoint_url = "https://api.openai.com/v1".to_string();
-                }
-                if self.model_name.is_empty()
-                    || self.model_name == "fontdiffuser-v1"
-                    || self.model_name.starts_with("gemini-")
-                {
-                    self.model_name = "gpt-image-1".to_string();
-                }
+                self.endpoint_url = "https://api.openai.com/v1".to_string();
+                self.model_name = "gpt-image-1".to_string();
             }
             AiFontProviderKind::GeminiApi => {
-                if self.endpoint_url.is_empty()
-                    || self.endpoint_url.contains("127.0.0.1:8090")
-                    || self.endpoint_url.contains("openai.com")
-                {
-                    self.endpoint_url = "https://generativelanguage.googleapis.com".to_string();
-                }
-                if self.model_name.is_empty()
-                    || self.model_name == "fontdiffuser-v1"
-                    || self.model_name.starts_with("gpt-")
-                {
-                    self.model_name = "gemini-nano-banana-2.1".to_string();
-                }
+                self.endpoint_url = "https://generativelanguage.googleapis.com".to_string();
+                self.model_name = "gemini-nano-banana-2.1".to_string();
             }
         }
     }
@@ -170,13 +150,115 @@ fn build_style_transfer_prompt(req: &FontSynthesisRequest) -> String {
     )
 }
 
-fn build_agent(timeout_secs: u64) -> ureq::Agent {
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BASE64_PAYLOAD_BYTES: usize = 14 * 1024 * 1024;
+const MAX_DECODED_IMAGE_SIDE: u32 = 4096;
+const MAX_DECODED_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+fn build_agent(timeout_secs: u64) -> Result<ureq::Agent, String> {
     let secs = timeout_secs.clamp(5, 600);
-    ureq::AgentBuilder::new()
+    let tls = native_tls::TlsConnector::new()
+        .map_err(|e| format!("系统 TLS 安全连接初始化失败: {e}"))?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(tls))
+        .redirects(0)
+        .timeout(Duration::from_secs(secs))
         .timeout_connect(Duration::from_secs(15.min(secs)))
         .timeout_read(Duration::from_secs(secs))
         .timeout_write(Duration::from_secs(30.min(secs)))
-        .build()
+        .build())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+}
+
+fn validate_provider_endpoint(
+    kind: AiFontProviderKind,
+    raw_url: &str,
+    allow_lan_local: bool,
+) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("AI 接口地址不能为空".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("AI 接口地址包含非法空白或控制字符".into());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("请勿在接口地址中附带 ? 查询参数或 # 片段，密钥请填入独立 API Key 栏".into());
+    }
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "AI 接口地址必须以 http:// 或 https:// 开头".to_string())?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if scheme_lc != "http" && scheme_lc != "https" {
+        return Err(format!("不支持的协议类型: {scheme}"));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("AI 接口地址缺少主机名".into());
+    }
+    if authority.contains('@') {
+        return Err("AI 接口地址禁止内嵌用户名或密钥 (@)".into());
+    }
+    let host = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| "IPv6 主机地址格式无效".to_string())?;
+        &authority[..=end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("AI 接口地址缺少有效主机名".into());
+    }
+    let loopback = is_loopback_host(host);
+    match kind {
+        AiFontProviderKind::Disabled => Err("AI 接口未启用".into()),
+        AiFontProviderKind::LocalHttp => {
+            if !loopback && !allow_lan_local {
+                return Err(
+                    "本地模型默认仅允许连接本机回环地址 (127.0.0.1 / localhost)；如需连接局域网推理机，请在设置中勾选「允许局域网推理节点」".into(),
+                );
+            }
+            Ok(trimmed.to_string())
+        }
+        AiFontProviderKind::OpenAiCompatible | AiFontProviderKind::GeminiApi => {
+            if scheme_lc != "https" && !loopback {
+                return Err("外部云端 API 接口必须使用 https:// 加密传输以保护密钥与扫描文档隐私".into());
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
+fn read_bounded_json_response(
+    resp: ureq::Response,
+    provider_label: &str,
+) -> Result<serde_json::Value, String> {
+    let status = resp.status();
+    if (300..400).contains(&status) {
+        return Err(format!(
+            "{provider_label} 接口返回重定向响应 (HTTP {status})，出于密钥与文档隐私安全已拒绝自动跳转"
+        ));
+    }
+    let mut limited = resp
+        .into_reader()
+        .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64);
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{provider_label} 读取响应数据失败: {e}"))?;
+    if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(format!(
+            "{provider_label} 响应体积超过 {} MiB 安全上限，已中止解析",
+            MAX_HTTP_RESPONSE_BYTES / (1024 * 1024)
+        ));
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| format!("{provider_label} 响应 JSON 解析失败: {e}"))
 }
 
 fn extract_base64_image_from_json(val: &serde_json::Value) -> Option<String> {
@@ -240,15 +322,54 @@ fn decode_and_normalize_response_image(
     } else {
         trimmed
     };
-    let clean_b64: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if payload.len() > MAX_BASE64_PAYLOAD_BYTES {
+        return Err(format!(
+            "{provider_label} 返回的 Base64 图像超过安全大小上限"
+        ));
+    }
+    let mut clean_b64 = Vec::with_capacity(payload.len());
+    for &b in payload.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            clean_b64.push(b);
+        }
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(clean_b64)
+        .decode(&clean_b64)
         .map_err(|e| format!("{provider_label} 返回的 Base64 图像解码失败: {e}"))?;
-    let dyn_img = image::load_from_memory(&bytes)
-        .map_err(|e| format!("{provider_label} 返回的图像格式无法解析: {e}"))?;
-    let tw = target_w.clamp(4, 4096);
-    let th = target_h.clamp(4, 4096);
-    let rgba = if dyn_img.width() == tw && dyn_img.height() == th {
+
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("{provider_label} 图像格式探测失败: {e}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    let dyn_img = reader
+        .decode()
+        .map_err(|e| format!("{provider_label} 返回的图像超出尺寸限制或无法解析: {e}"))?;
+    let (src_w, src_h) = (dyn_img.width(), dyn_img.height());
+    if src_w < 2 || src_h < 2 {
+        return Err(format!("{provider_label} 返回的图像尺寸过小 ({src_w}x{src_h})"));
+    }
+
+    let tw = target_w.clamp(4, MAX_DECODED_IMAGE_SIDE);
+    let th = target_h.clamp(4, MAX_DECODED_IMAGE_SIDE);
+    let src_aspect = src_w as f64 / src_h as f64;
+    let dst_aspect = tw as f64 / th as f64;
+    let ratio = if src_aspect >= dst_aspect {
+        src_aspect / dst_aspect.max(1e-4)
+    } else {
+        dst_aspect / src_aspect.max(1e-4)
+    };
+    if ratio > 2.4 {
+        return Err(format!(
+            "{provider_label} 返回图像宽高比 ({src_w}x{src_h}) 与目标文本框 ({tw}x{th}) 差异过大，已拒绝拉伸变形贴图"
+        ));
+    }
+
+    let rgba = if src_w == tw && src_h == th {
         dyn_img.to_rgba8()
     } else {
         dyn_img.resize_exact(tw, th, FilterType::Lanczos3).to_rgba8()
@@ -261,21 +382,56 @@ fn decode_and_normalize_response_image(
     })
 }
 
-fn format_ureq_error(label: &str, err: ureq::Error) -> String {
+fn sanitize_error_snippet(raw: &str, secret_to_redact: &str) -> String {
+    let mut s = raw.to_string();
+    let trimmed_secret = secret_to_redact.trim();
+    if trimmed_secret.len() >= 4 {
+        s = s.replace(trimmed_secret, "[REDACTED]");
+    }
+    // Strip URL query parameters if echoed by transport errors
+    while let Some(q_idx) = s.find('?') {
+        let end = s[q_idx..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
+            .map(|off| q_idx + off)
+            .unwrap_or(s.len());
+        s.replace_range(q_idx..end, "?[REDACTED]");
+        if end >= s.len() {
+            break;
+        }
+        break;
+    }
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+fn format_ureq_error(label: &str, err: ureq::Error, api_key: &str) -> String {
     match err {
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            let detail = serde_json::from_str::<serde_json::Value>(&body)
+            let mut body_buf = Vec::new();
+            let _ = resp.into_reader().take(4096).read_to_end(&mut body_buf);
+            let body = String::from_utf8_lossy(&body_buf);
+            let raw_detail = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| {
                     v.get("error")
-                        .and_then(|e| e.get("message").or(Some(e)))
-                        .map(|m| m.to_string())
+                        .and_then(|e| {
+                            e.get("message")
+                                .and_then(|m| m.as_str().map(str::to_string))
+                                .or_else(|| Some(e.to_string()))
+                        })
                 })
-                .unwrap_or_else(|| body.chars().take(180).collect());
-            format!("{label} 接口返回 HTTP {code}: {detail}")
+                .unwrap_or_else(|| body.into_owned());
+            let safe_detail = sanitize_error_snippet(&raw_detail, api_key);
+            format!("{label} 接口返回 HTTP {code}: {safe_detail}")
         }
-        ureq::Error::Transport(t) => format!("{label} 网络连接失败: {t}"),
+        ureq::Error::Transport(t) => {
+            let safe_t = sanitize_error_snippet(&t.to_string(), api_key);
+            format!("{label} 网络连接失败: {safe_t}")
+        }
     }
 }
 
@@ -285,10 +441,11 @@ pub struct LocalHttpFontProvider {
 
 impl FontSynthesisProvider for LocalHttpFontProvider {
     fn synthesize(&self, req: &FontSynthesisRequest) -> Result<FontSynthesisResponse, String> {
-        let url = self.cfg.endpoint_url.trim();
-        if url.is_empty() {
-            return Err("本地模型接口 URL 不能为空".into());
-        }
+        let url = validate_provider_endpoint(
+            AiFontProviderKind::LocalHttp,
+            &self.cfg.endpoint_url,
+            self.cfg.allow_lan_local_http,
+        )?;
         let ref_b64 = base64::engine::general_purpose::STANDARD.encode(&req.reference_crop_png);
         let bg_b64 = base64::engine::general_purpose::STANDARD.encode(&req.clean_background_png);
         let prompt = build_style_transfer_prompt(req);
@@ -306,8 +463,8 @@ impl FontSynthesisProvider for LocalHttpFontProvider {
             "images": [ref_b64, bg_b64],
         });
 
-        let agent = build_agent(self.cfg.timeout_secs);
-        let mut request = agent.post(url).set("Content-Type", "application/json");
+        let agent = build_agent(self.cfg.timeout_secs)?;
+        let mut request = agent.post(&url).set("Content-Type", "application/json");
         if !self.cfg.api_key.trim().is_empty() {
             request = request.set(
                 "Authorization",
@@ -316,10 +473,8 @@ impl FontSynthesisProvider for LocalHttpFontProvider {
         }
         let resp = request
             .send_json(body)
-            .map_err(|e| format_ureq_error("本地模型", e))?;
-        let val: serde_json::Value = resp
-            .into_json()
-            .map_err(|e| format!("本地模型响应 JSON 解析失败: {e}"))?;
+            .map_err(|e| format_ureq_error("本地模型", e, &self.cfg.api_key))?;
+        let val = read_bounded_json_response(resp, "本地模型")?;
         let b64 = extract_base64_image_from_json(&val).ok_or_else(|| {
             "本地模型未返回有效图像字段（需包含 image_base64 / b64_json / images）".to_string()
         })?;
@@ -338,17 +493,21 @@ pub struct OpenAiCompatibleFontProvider {
 
 impl FontSynthesisProvider for OpenAiCompatibleFontProvider {
     fn synthesize(&self, req: &FontSynthesisRequest) -> Result<FontSynthesisResponse, String> {
-        let base = self.cfg.endpoint_url.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err("OpenAI 兼容接口地址不能为空".into());
-        }
+        let validated_base = validate_provider_endpoint(
+            AiFontProviderKind::OpenAiCompatible,
+            &self.cfg.endpoint_url,
+            false,
+        )?;
+        let base = validated_base.trim_end_matches('/');
         if self.cfg.api_key.trim().is_empty() {
             return Err("请先在 AI 接口设置中填写 API Key".into());
         }
-        let url = if base.ends_with("/images/edits")
-            || base.ends_with("/images/generations")
-            || base.ends_with("/responses")
-        {
+        if base.ends_with("/images/generations") || base.ends_with("/responses") {
+            return Err(
+                "OpenAI 兼容字体复现必须使用支持双参考图输入的 /v1/images/edits 接口（不支持 /images/generations 或 /responses）".into(),
+            );
+        }
+        let url = if base.ends_with("/images/edits") {
             base.to_string()
         } else {
             format!("{base}/images/edits")
@@ -360,65 +519,53 @@ impl FontSynthesisProvider for OpenAiCompatibleFontProvider {
             self.cfg.model_name.trim()
         };
         let prompt = build_style_transfer_prompt(req);
-        let agent = build_agent(self.cfg.timeout_secs);
+        let agent = build_agent(self.cfg.timeout_secs)?;
 
-        let resp = if url.ends_with("/images/generations") {
-            let body = serde_json::json!({
-                "model": model,
-                "prompt": prompt,
-                "response_format": "b64_json",
-            });
-            agent
-                .post(&url)
-                .set("Authorization", &format!("Bearer {}", self.cfg.api_key.trim()))
-                .set("Content-Type", "application/json")
-                .send_json(body)
-                .map_err(|e| format_ureq_error("OpenAI API", e))?
-        } else {
-            // Standard OpenAI `/v1/images/edits` multipart/form-data with both reference & background PNGs
-            let boundary = format!("----PdfEditorFontBoundary{}", std::process::id());
-            let mut mp = Vec::with_capacity(
-                req.reference_crop_png.len() + req.clean_background_png.len() + 2048,
-            );
-            let write_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
-                buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                buf.extend_from_slice(
-                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n")
-                        .as_bytes(),
-                );
-            };
-            let write_png = |buf: &mut Vec<u8>, field: &str, filename: &str, data: &[u8]| {
-                buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-                buf.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n"
-                    )
+        // Standard OpenAI `/v1/images/edits` multipart/form-data with both reference & background PNGs
+        let boundary = format!("----PdfEditorFontBoundary{}", std::process::id());
+        let mut mp = Vec::with_capacity(
+            req.reference_crop_png.len() + req.clean_background_png.len() + 2048,
+        );
+        let write_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
+            buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            buf.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n")
                     .as_bytes(),
-                );
-                buf.extend_from_slice(data);
-                buf.extend_from_slice(b"\r\n");
-            };
-            write_field(&mut mp, "model", model);
-            write_field(&mut mp, "prompt", &prompt);
-            write_field(&mut mp, "response_format", "b64_json");
-            write_png(&mut mp, "image[]", "reference_font.png", &req.reference_crop_png);
-            write_png(&mut mp, "image[]", "clean_paper.png", &req.clean_background_png);
-            mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-
-            agent
-                .post(&url)
-                .set("Authorization", &format!("Bearer {}", self.cfg.api_key.trim()))
-                .set(
-                    "Content-Type",
-                    &format!("multipart/form-data; boundary={boundary}"),
-                )
-                .send_bytes(&mp)
-                .map_err(|e| format_ureq_error("OpenAI API", e))?
+            );
         };
+        let write_png = |buf: &mut Vec<u8>, field: &str, filename: &str, data: &[u8]| {
+            buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            buf.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(b"\r\n");
+        };
+        write_field(&mut mp, "model", model);
+        write_field(&mut mp, "prompt", &prompt);
+        if model.to_ascii_lowercase().starts_with("gpt-image") {
+            write_field(&mut mp, "output_format", "png");
+        } else {
+            write_field(&mut mp, "response_format", "b64_json");
+        }
+        write_png(&mut mp, "image[]", "reference_font.png", &req.reference_crop_png);
+        write_png(&mut mp, "image[]", "clean_paper.png", &req.clean_background_png);
+        mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
-        let val: serde_json::Value = resp
-            .into_json()
-            .map_err(|e| format!("OpenAI 兼容接口响应 JSON 解析失败: {e}"))?;
+        let resp = agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {}", self.cfg.api_key.trim()))
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send_bytes(&mp)
+            .map_err(|e| format_ureq_error("OpenAI API", e, &self.cfg.api_key))?;
+
+        let val = read_bounded_json_response(resp, "OpenAI API")?;
         let b64 = extract_base64_image_from_json(&val)
             .ok_or_else(|| "OpenAI 兼容接口未返回 data[0].b64_json 图像数据".to_string())?;
         decode_and_normalize_response_image(
@@ -436,10 +583,12 @@ pub struct GeminiFontProvider {
 
 impl FontSynthesisProvider for GeminiFontProvider {
     fn synthesize(&self, req: &FontSynthesisRequest) -> Result<FontSynthesisResponse, String> {
-        let base = self.cfg.endpoint_url.trim().trim_end_matches('/');
-        if base.is_empty() {
-            return Err("Gemini API 地址不能为空".into());
-        }
+        let validated_base = validate_provider_endpoint(
+            AiFontProviderKind::GeminiApi,
+            &self.cfg.endpoint_url,
+            false,
+        )?;
+        let base = validated_base.trim_end_matches('/');
         if self.cfg.api_key.trim().is_empty() {
             return Err("请先在 AI 接口设置中填写 Gemini API Key".into());
         }
@@ -471,17 +620,15 @@ impl FontSynthesisProvider for GeminiFontProvider {
             }
         });
 
-        let agent = build_agent(self.cfg.timeout_secs);
+        let agent = build_agent(self.cfg.timeout_secs)?;
         let resp = agent
             .post(&url)
             .set("x-goog-api-key", self.cfg.api_key.trim())
             .set("Api-Revision", "2026-05-20")
             .set("Content-Type", "application/json")
             .send_json(body)
-            .map_err(|e| format_ureq_error("Gemini API", e))?;
-        let val: serde_json::Value = resp
-            .into_json()
-            .map_err(|e| format!("Gemini API 响应 JSON 解析失败: {e}"))?;
+            .map_err(|e| format_ureq_error("Gemini API", e, &self.cfg.api_key))?;
+        let val = read_bounded_json_response(resp, "Gemini API")?;
         let b64 = extract_base64_image_from_json(&val)
             .ok_or_else(|| "Gemini API 响应中未找到生成的图像内容".to_string())?;
         decode_and_normalize_response_image(
@@ -537,18 +684,21 @@ pub fn prepare_synthesis_request_from_session(
         .map_err(|e| format!("渲染源扫描页失败: {e}"))?;
     let rgb = bmp.to_rgb_image();
     let (iw, ih) = (rgb.width(), rgb.height());
+    if iw < 4 || ih < 4 {
+        return Err("扫描页图像尺寸过小，无法提取参考字体区域".into());
+    }
     let sx = iw as f64 / pw_pt.max(1.0);
     let sy = ih as f64 / ph_pt.max(1.0);
 
-    // 1. Reference crop showing original scanned font strokes
+    // 1. Reference crop showing original scanned font strokes (fixes N1)
     let ref_pt = orig_rect_pt
         .expand(3.0)
         .intersection(&page_domain)
-        .unwrap_or(RectPt::new(0.0, 0.0, pw_pt.min(120.0), ph_pt.min(40.0)));
-    let rx0 = ((ref_pt.x0 * sx).floor().max(0.0) as u32).min(iw.saturating_sub(2));
-    let ry0 = ((ref_pt.y0 * sy).floor().max(0.0) as u32).min(ih.saturating_sub(2));
-    let rx1 = ((ref_pt.x1 * sx).ceil() as u32).clamp(rx0 + 2, iw);
-    let ry1 = ((ref_pt.y1 * sy).ceil() as u32).clamp(ry0 + 2, ih);
+        .ok_or_else(|| "原扫描参考区域位于页面范围之外，无法提取笔锋样本".to_string())?;
+    let rx0 = ((ref_pt.x0 * sx).floor().max(0.0) as u32).min(iw - 2);
+    let ry0 = ((ref_pt.y0 * sy).floor().max(0.0) as u32).min(ih - 2);
+    let rx1 = ((ref_pt.x1 * sx).ceil().max((rx0 + 2) as f64) as u32).min(iw);
+    let ry1 = ((ref_pt.y1 * sy).ceil().max((ry0 + 2) as f64) as u32).min(ih);
     let ref_crop = rgb.view(rx0, ry0, rx1 - rx0, ry1 - ry0).to_image();
     let mut ref_png = Cursor::new(Vec::new());
     ref_crop
@@ -559,10 +709,10 @@ pub fn prepare_synthesis_request_from_session(
     let dst_pt = target_rect_pt
         .intersection(&page_domain)
         .ok_or_else(|| "当前文本框超出页面范围".to_string())?;
-    let dx0 = ((dst_pt.x0 * sx).floor().max(0.0) as u32).min(iw.saturating_sub(2));
-    let dy0 = ((dst_pt.y0 * sy).floor().max(0.0) as u32).min(ih.saturating_sub(2));
-    let dx1 = ((dst_pt.x1 * sx).ceil() as u32).clamp(dx0 + 2, iw);
-    let dy1 = ((dst_pt.y1 * sy).ceil() as u32).clamp(dy0 + 2, ih);
+    let dx0 = ((dst_pt.x0 * sx).floor().max(0.0) as u32).min(iw - 2);
+    let dy0 = ((dst_pt.y0 * sy).floor().max(0.0) as u32).min(ih - 2);
+    let dx1 = ((dst_pt.x1 * sx).ceil().max((dx0 + 2) as f64) as u32).min(iw);
+    let dy1 = ((dst_pt.y1 * sy).ceil().max((dy0 + 2) as f64) as u32).min(ih);
 
     let pad = (scan_params.mask_dilation_px as u32 + 12).max(12);
     let cx0 = dx0.saturating_sub(pad);
@@ -578,11 +728,31 @@ pub fn prepare_synthesis_request_from_session(
         scan_params.protect_lines,
         scan_params.grain_seed ^ block_id.0,
     );
-    let clean_bg = repaired
+    let mut clean_bg = repaired
         .clean_rgb
-        .view(inner.0, inner.1, (inner.2 - inner.0).max(1), (inner.3 - inner.1).max(1))
+        .view(
+            inner.0,
+            inner.1,
+            (inner.2 - inner.0).max(2),
+            (inner.3 - inner.1).max(2),
+        )
         .to_image();
-    let (tw, th) = (clean_bg.width().clamp(8, 2048), clean_bg.height().clamp(8, 2048));
+
+    // N3: Uniform aspect-preserving scale down when either side exceeds 2048px,
+    // ensuring `clean_background_png` pixel dimensions match `(tw, th)`!
+    let max_side = clean_bg.width().max(clean_bg.height());
+    if max_side > 2048 {
+        let scale = 2048.0 / max_side as f64;
+        let nw = ((clean_bg.width() as f64 * scale).round() as u32).clamp(4, 2048);
+        let nh = ((clean_bg.height() as f64 * scale).round() as u32).clamp(4, 2048);
+        clean_bg = image::imageops::resize(&clean_bg, nw, nh, FilterType::Lanczos3);
+    } else if clean_bg.width() < 8 || clean_bg.height() < 8 {
+        let scale = (8.0 / (clean_bg.width().min(clean_bg.height()).max(1) as f64)).max(1.0);
+        let nw = ((clean_bg.width() as f64 * scale).round() as u32).clamp(8, 2048);
+        let nh = ((clean_bg.height() as f64 * scale).round() as u32).clamp(8, 2048);
+        clean_bg = image::imageops::resize(&clean_bg, nw, nh, FilterType::Lanczos3);
+    }
+    let (tw, th) = (clean_bg.width(), clean_bg.height());
     let mut bg_png = Cursor::new(Vec::new());
     clean_bg
         .write_to(&mut bg_png, ImageFormat::Png)
@@ -695,6 +865,7 @@ mod tests {
             model_name: "fontdiffuser-local".into(),
             timeout_secs: 10,
             persist_api_key: false,
+            allow_lan_local_http: false,
         };
         let local_res = synthesize_with_config(&local_cfg, &sample_req).unwrap();
         let captured_local = local_srv.join().unwrap();
@@ -712,6 +883,7 @@ mod tests {
             model_name: "gpt-image-1".into(),
             timeout_secs: 10,
             persist_api_key: false,
+            allow_lan_local_http: false,
         };
         let oai_res = synthesize_with_config(&oai_cfg, &sample_req).unwrap();
         let captured_oai = oai_srv.join().unwrap();
@@ -729,6 +901,7 @@ mod tests {
             model_name: "gemini-nano-banana-2.1".into(),
             timeout_secs: 10,
             persist_api_key: false,
+            allow_lan_local_http: false,
         };
         let gem_res = synthesize_with_config(&gem_cfg, &sample_req).unwrap();
         let captured_gem = gem_srv.join().unwrap();
@@ -737,5 +910,159 @@ mod tests {
         assert!(captured_gem.contains("gemini-nano-banana-2.1"));
         assert_eq!(gem_res.rgba_width, 48);
         assert_eq!(gem_res.rgba_height, 20);
+    }
+
+    #[test]
+    fn test_codex_review_tls_connector_credential_isolation_redirects_and_bounds() {
+        let png_in = make_sample_png(24, 12, [245, 244, 240, 255]);
+        let sample_req = FontSynthesisRequest {
+            reference_crop_png: png_in.clone(),
+            clean_background_png: png_in,
+            source_text: "2024-01-01".into(),
+            target_text: "2026-12-26".into(),
+            target_width_px: 360,
+            target_height_px: 24,
+        };
+
+        // 1. B1: HTTPS provider MUST initiate a real TLS ClientHello (`0x16 0x03 ...`) rather than failing with NoTlsConfig!
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let tls_srv = thread::spawn(move || -> Vec<u8> {
+            tls_listener.set_nonblocking(false).unwrap();
+            if let Ok((mut stream, _)) = tls_listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut first = [0u8; 8];
+                let n = stream.read(&mut first).unwrap_or(0);
+                first[..n].to_vec()
+            } else {
+                Vec::new()
+            }
+        });
+        let https_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::GeminiApi,
+            endpoint_url: format!("https://{tls_addr}"),
+            api_key: "AIza-tls-handshake-probe".into(),
+            model_name: "gemini-nano-banana-2.1".into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        let _ = synthesize_with_config(&https_cfg, &sample_req);
+        let client_hello = tls_srv.join().unwrap();
+        assert!(
+            client_hello.len() >= 2 && client_hello[0] == 0x16 && client_hello[1] == 0x03,
+            "B1 regression: HTTPS request did not send a TLS ClientHello (received bytes: {client_hello:?})"
+        );
+
+        // 2. B2: Switching provider kind MUST clear API key and reset custom remote endpoint URL!
+        let mut cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::OpenAiCompatible,
+            endpoint_url: "https://custom-gateway.example.org/v1".into(),
+            api_key: "sk-live-secret-do-not-leak".into(),
+            model_name: "custom-img-edit-1".into(),
+            timeout_secs: 60,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        cfg.apply_preset_if_switching(AiFontProviderKind::LocalHttp);
+        assert!(
+            cfg.api_key.is_empty(),
+            "B2 regression: switching provider leaked previous API key!"
+        );
+        assert!(
+            cfg.endpoint_url.starts_with("http://127.0.0.1"),
+            "B2 regression: switching to LocalHttp preserved custom external URL {}!",
+            cfg.endpoint_url
+        );
+
+        // 2b. B2: External providers MUST reject plain non-loopback `http://` and HTTP 302 redirects!
+        let plain_remote_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::OpenAiCompatible,
+            endpoint_url: "http://remote-gateway.example.org/v1".into(),
+            api_key: "sk-test".into(),
+            model_name: "gpt-image-1".into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        assert!(
+            synthesize_with_config(&plain_remote_cfg, &sample_req).is_err(),
+            "B2 regression: non-loopback plain HTTP external endpoint was allowed!"
+        );
+
+        let trap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        trap_listener.set_nonblocking(true).unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = redir_listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut tmp = [0u8; 2048];
+                let _ = stream.read(&mut tmp);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{trap_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let redir_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::GeminiApi,
+            endpoint_url: format!("http://{redir_addr}"),
+            api_key: "AIza-do-not-forward-on-redirect".into(),
+            model_name: "gemini-nano-banana-2.1".into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        let redir_res = synthesize_with_config(&redir_cfg, &sample_req);
+        redir_srv.join().unwrap();
+        assert!(redir_res.is_err(), "302 redirect must be rejected!");
+        assert!(
+            trap_listener.accept().is_err(),
+            "B2 regression: ureq followed 302 redirect and contacted redirect target!"
+        );
+
+        // 3. M6: OpenAiCompatible MUST reject incompatible `/responses` and `/images/generations` endpoints!
+        for bad_ep in [
+            "http://127.0.0.1:9/v1/responses",
+            "http://127.0.0.1:9/v1/images/generations",
+        ] {
+            let bad_cfg = AiFontProviderConfig {
+                kind: AiFontProviderKind::OpenAiCompatible,
+                endpoint_url: bad_ep.into(),
+                api_key: "sk-test".into(),
+                model_name: "gpt-image-1".into(),
+                timeout_secs: 5,
+                persist_api_key: false,
+                allow_lan_local_http: false,
+            };
+            assert!(
+                synthesize_with_config(&bad_cfg, &sample_req).is_err(),
+                "M6 regression: incompatible endpoint {bad_ep} was not rejected upfront!"
+            );
+        }
+
+        // 4. N3: Severely mismatched aspect ratio (120x120 square returned for 360x24 narrow line) MUST be rejected!
+        let square_png = make_sample_png(120, 120, [30, 30, 30, 255]);
+        let sq_b64 = base64::engine::general_purpose::STANDARD.encode(&square_png);
+        let (sq_url, sq_srv) =
+            spawn_one_shot_http_server(format!(r#"{{"image_base64":"{sq_b64}"}}"#));
+        let sq_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::LocalHttp,
+            endpoint_url: format!("{sq_url}/v1/synthesize-font"),
+            api_key: String::new(),
+            model_name: "fontdiffuser-local".into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: false,
+        };
+        let sq_res = synthesize_with_config(&sq_cfg, &sample_req);
+        let _ = sq_srv.join();
+        assert!(
+            sq_res.is_err(),
+            "N3 regression: 1:1 square image returned for 15:1 text line was stretched instead of rejected!"
+        );
     }
 }

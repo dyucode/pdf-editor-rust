@@ -93,30 +93,50 @@ impl PageGlyphAtlas {
                 + 0.114 * sample.ink_color.b as f32;
             let span = (paper_luma - ink_luma).abs().max(28.0);
 
+            let ink_sat = sample
+                .ink_color
+                .r
+                .max(sample.ink_color.g)
+                .max(sample.ink_color.b)
+                .saturating_sub(
+                    sample
+                        .ink_color
+                        .r
+                        .min(sample.ink_color.g)
+                        .min(sample.ink_color.b),
+                );
             let mut neutral_hits = 0usize;
-            for p in crop.pixels() {
-                let luma = 0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32;
-                let cmax = p.0[0].max(p.0[1]).max(p.0[2]);
-                let cmin = p.0[0].min(p.0[1]).min(p.0[2]);
-                if (luma - paper_luma).abs() > 20.0 && cmax - cmin <= 45 {
-                    neutral_hits += 1;
+            if ink_sat <= 38 {
+                for p in crop.pixels() {
+                    let luma =
+                        0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32;
+                    let cmax = p.0[0].max(p.0[1]).max(p.0[2]);
+                    let cmin = p.0[0].min(p.0[1]).min(p.0[2]);
+                    if (luma - paper_luma).abs() > span * 0.55 && cmax - cmin <= 32 {
+                        neutral_hits += 1;
+                    }
                 }
             }
-            let filter_stamps = neutral_hits >= 12;
+            let filter_red_stamps = ink_sat <= 38 && neutral_hits >= 16;
 
             let mut alpha_map = vec![0.0f32; cw * ch];
             for y in 0..ch {
                 for x in 0..cw {
                     let p = crop.get_pixel(x as u32, y as u32).0;
-                    if filter_stamps {
-                        let cmax = p[0].max(p[1]).max(p[2]);
-                        let cmin = p[0].min(p[1]).min(p[2]);
-                        if cmax - cmin > 55 {
+                    if filter_red_stamps {
+                        // Suppress overlapping bright red official seal ink while preserving blue/black/colored pen text!
+                        let red_excess = p[0] as i32 - (p[1].max(p[2]) as i32);
+                        if red_excess > 45 {
                             continue;
                         }
                     }
                     let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
-                    let norm = ((luma - paper_luma).abs() / span).clamp(0.0, 1.0);
+                    let color_dist = ((p[0] as f32 - sample.paper_color.r as f32).abs()
+                        + (p[1] as f32 - sample.paper_color.g as f32).abs()
+                        + (p[2] as f32 - sample.paper_color.b as f32).abs())
+                        / 3.0;
+                    let norm = (((luma - paper_luma).abs().max(color_dist * 0.85)) / span)
+                        .clamp(0.0, 1.0);
                     if norm > 0.08 {
                         alpha_map[y * cw + x] = norm;
                     }

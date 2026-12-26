@@ -15,6 +15,7 @@ pub struct DocumentSession {
     pub doc_id: DocumentId,
     pub source_bytes: Arc<[u8]>,
     history: RevisionHistory,
+    baseline_scan_params: BTreeMap<BlockId, ScanRepairParams>,
     next_revision_num: u64,
     next_block_num: u64,
     next_z_order: u64,
@@ -28,11 +29,13 @@ impl DocumentSession {
         initial_blocks: Vec<EditableBlock>,
     ) -> Self {
         let mut map = BTreeMap::new();
+        let mut baseline_scan_params = BTreeMap::new();
         let mut max_block = 0u64;
         let mut max_z = 0u64;
         for blk in initial_blocks {
             max_block = max_block.max(blk.id.0);
             max_z = max_z.max(blk.z_order);
+            baseline_scan_params.insert(blk.id, blk.scan_params);
             map.insert(blk.id, blk);
         }
         let initial = RevisionSnapshot {
@@ -43,11 +46,28 @@ impl DocumentSession {
             doc_id,
             source_bytes: Arc::from(source_bytes.into_boxed_slice()),
             history: RevisionHistory::new(initial),
+            baseline_scan_params,
             next_revision_num: 1,
             next_block_num: max_block + 1,
             next_z_order: max_z + 1,
             saved_revision: RevisionId(0),
         }
+    }
+
+    fn compute_block_dirty(&self, blk: &EditableBlock) -> bool {
+        if matches!(blk.source, SourceAnchor::Inserted { .. }) {
+            return true;
+        }
+        let base_scan = self
+            .baseline_scan_params
+            .get(&blk.id)
+            .copied()
+            .unwrap_or_default();
+        let matches_original = blk.current == blk.original_content
+            && blk.geometry == blk.original_geometry
+            && blk.scan_params == base_scan
+            && blk.active_synthesized_patch().is_none();
+        !matches_original
     }
 
     pub fn current_revision(&self) -> RevisionId {
@@ -155,6 +175,7 @@ impl DocumentSession {
             blk.z_order = self.next_z_order;
             self.next_z_order += 1;
             blk.dirty = false;
+            self.baseline_scan_params.insert(blk.id, blk.scan_params);
             assigned.push(blk);
         }
         self.history.for_each_snapshot_mut(|snap| {
@@ -187,38 +208,52 @@ impl DocumentSession {
         new_geometry: ParagraphGeometry,
         scan_params: Option<ScanRepairParams>,
     ) -> Option<RevisionId> {
+        self.commit_block_edit_with_patch(id, new_content, new_geometry, scan_params, None)
+    }
+
+    /// Atomically commits content, geometry, scan parameters, and an optional explicit
+    /// `SynthesizedScanPatch` override in a SINGLE revision step (fixes M3 & M9).
+    pub fn commit_block_edit_with_patch(
+        &mut self,
+        id: BlockId,
+        new_content: BlockContent,
+        new_geometry: ParagraphGeometry,
+        scan_params: Option<ScanRepairParams>,
+        patch_override: Option<Option<SynthesizedScanPatch>>,
+    ) -> Option<RevisionId> {
         let existing = self.history.current().blocks.get(&id)?;
         let resolved_scan = scan_params.unwrap_or(existing.scan_params);
+        let new_plain = new_content.plain_text();
+        let next_patch = if new_content == BlockContent::Deleted {
+            None
+        } else if let Some(explicit) = patch_override {
+            explicit.filter(|p| p.for_plain_text == new_plain)
+        } else {
+            existing
+                .synthesized_patch
+                .clone()
+                .filter(|p| p.for_plain_text == new_plain)
+        };
+
         if existing.current == new_content
             && existing.geometry == new_geometry
             && existing.scan_params == resolved_scan
+            && existing.synthesized_patch == next_patch
         {
             return None;
         }
 
         let mut next_blocks = self.history.current().blocks.clone();
         let blk = next_blocks.get_mut(&id)?;
-        let new_plain = new_content.plain_text();
-        if blk
-            .synthesized_patch
-            .as_ref()
-            .is_some_and(|p| p.for_plain_text != new_plain || new_content == BlockContent::Deleted)
-        {
-            blk.synthesized_patch = None;
-        }
+        blk.synthesized_patch = next_patch;
         blk.current = new_content;
         blk.geometry = new_geometry;
         blk.scan_params = resolved_scan;
         blk.version += 1;
         blk.z_order = self.next_z_order;
         self.next_z_order += 1;
-
-        let matches_original = !matches!(blk.source, SourceAnchor::Inserted { .. })
-            && blk.current == blk.original_content
-            && blk.geometry == blk.original_geometry
-            && blk.scan_params == ScanRepairParams::default()
-            && blk.synthesized_patch.is_none();
-        blk.dirty = !matches_original;
+        let is_dirty = self.compute_block_dirty(blk);
+        blk.dirty = is_dirty;
 
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
@@ -235,16 +270,23 @@ impl DocumentSession {
         patch: Option<SynthesizedScanPatch>,
     ) -> Option<RevisionId> {
         let existing = self.history.current().blocks.get(&id)?;
-        if existing.synthesized_patch == patch {
+        let cur_plain = existing.current.plain_text();
+        let normalized = if existing.current == BlockContent::Deleted {
+            None
+        } else {
+            patch.filter(|p| p.for_plain_text == cur_plain)
+        };
+        if existing.synthesized_patch == normalized {
             return None;
         }
         let mut next_blocks = self.history.current().blocks.clone();
         let blk = next_blocks.get_mut(&id)?;
-        blk.synthesized_patch = patch;
+        blk.synthesized_patch = normalized;
         blk.version += 1;
         blk.z_order = self.next_z_order;
         self.next_z_order += 1;
-        blk.dirty = true;
+        let is_dirty = self.compute_block_dirty(blk);
+        blk.dirty = is_dirty;
 
         let rev = RevisionId(self.next_revision_num);
         self.next_revision_num += 1;
@@ -282,6 +324,7 @@ impl DocumentSession {
         block.version = 0;
         block.original_content = block.current.clone();
         block.original_geometry = block.geometry;
+        self.baseline_scan_params.insert(id, block.scan_params);
         self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.insert(id, block.clone());
         });

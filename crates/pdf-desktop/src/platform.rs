@@ -174,17 +174,50 @@ pub fn load_user_preferences() -> UserPreferences {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+pub fn serialize_preferences_for_disk(
+    prefs: &UserPreferences,
+) -> Result<String, serde_json::Error> {
+    let mut disk_copy = prefs.clone();
+    if !disk_copy.ai_font_provider.persist_api_key {
+        disk_copy.ai_font_provider.api_key.clear();
+    }
+    serde_json::to_string_pretty(&disk_copy)
+}
+
 pub fn save_user_preferences(prefs: &UserPreferences) {
     let Some(dir) = app_config_dir() else {
         return;
     };
     if fs::create_dir_all(&dir).is_ok() {
-        let mut disk_copy = prefs.clone();
-        if !disk_copy.ai_font_provider.persist_api_key {
-            disk_copy.ai_font_provider.api_key.clear();
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&disk_copy) {
+        if let Ok(json) = serialize_preferences_for_disk(prefs) {
             let _ = fs::write(dir.join("preferences.json"), json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_font_synth::AiFontProviderKind;
+
+    #[test]
+    fn test_session_only_api_key_never_serialized_to_disk() {
+        let mut prefs = UserPreferences::default();
+        prefs.ai_font_provider.kind = AiFontProviderKind::GeminiApi;
+        prefs.ai_font_provider.api_key = "AIza-SuperSecretSessionOnlyKey".into();
+        prefs.ai_font_provider.persist_api_key = false;
+
+        let disk_json = serialize_preferences_for_disk(&prefs).unwrap();
+        assert!(
+            !disk_json.contains("AIza-SuperSecretSessionOnlyKey"),
+            "Session-only API key leaked into serialized preferences.json!"
+        );
+        assert_eq!(
+            prefs.ai_font_provider.api_key,
+            "AIza-SuperSecretSessionOnlyKey"
+        );
+        let reloaded: UserPreferences = serde_json::from_str(&disk_json).unwrap();
+        assert!(reloaded.ai_font_provider.api_key.is_empty());
+        assert_eq!(reloaded.ai_font_provider.kind, AiFontProviderKind::GeminiApi);
     }
 }

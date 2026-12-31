@@ -248,6 +248,7 @@ pub struct PdfEditorApp {
     prewarmed_clean_surface: Option<(CleanSurfaceIdentity, egui::TextureHandle)>,
     ocr_completed_pages: HashSet<u32>,
     ocr_inflight_pages: HashSet<u32>,
+    inflight_region_jobs: HashSet<JobKey>,
 
     status_banner: Option<String>,
     password_modal: Option<PasswordModalState>,
@@ -328,6 +329,7 @@ impl PdfEditorApp {
             prewarmed_clean_surface: None,
             ocr_completed_pages: HashSet::new(),
             ocr_inflight_pages: HashSet::new(),
+            inflight_region_jobs: HashSet::new(),
             status_banner: None,
             password_modal: None,
             show_close_modal: false,
@@ -503,6 +505,7 @@ impl PdfEditorApp {
                 self.prewarmed_clean_surface = None;
                 self.ocr_completed_pages.clear();
                 self.ocr_inflight_pages.clear();
+                self.inflight_region_jobs.clear();
                 self.cached_page_glyph_atlases.clear();
                 self.requested_page_atlases.clear();
                 self.failed_page_atlases.clear();
@@ -729,10 +732,11 @@ impl PdfEditorApp {
     }
 
     pub fn evaluate_close_request(&mut self, simulated_inflight_save: bool) -> CloseDecision {
-        // M3: Always protect in-flight saves & PNG exports BEFORE honoring `allow_verified_close`!
+        // M3: Always protect in-flight saves, PNG exports & region mutations BEFORE honoring `allow_verified_close`!
         if simulated_inflight_save
             || self.save_coordinator.has_inflight_saves()
             || self.has_inflight_png_exports()
+            || !self.inflight_region_jobs.is_empty()
         {
             return CloseDecision::WaitInflightSave;
         }
@@ -801,6 +805,9 @@ impl PdfEditorApp {
                 JobKind::PageGlyphAtlas { atlas_gen } => {
                     self.requested_page_atlases
                         .remove(&(k.doc_id, k.page_index, atlas_gen));
+                }
+                JobKind::RegionOcr { .. } => {
+                    self.inflight_region_jobs.remove(&k);
                 }
                 _ => {}
             }
@@ -1118,18 +1125,20 @@ impl PdfEditorApp {
         });
 
         let session_token = self.editor_interaction_token;
+        let region_key = JobKey {
+            doc_id: sess.doc_id,
+            revision: sess.current_revision(),
+            page_index: self.current_page,
+            generation: self.generation,
+            kind: JobKind::RegionOcr {
+                region_hash,
+                session_token,
+            },
+        };
+        self.inflight_region_jobs.insert(region_key);
         self.enqueue_scheduled_job(ScheduledJob {
             priority: JobPriority::P0ActiveEditCleanSurface,
-            key: JobKey {
-                doc_id: sess.doc_id,
-                revision: sess.current_revision(),
-                page_index: self.current_page,
-                generation: self.generation,
-                kind: JobKind::RegionOcr {
-                    region_hash,
-                    session_token,
-                },
-            },
+            key: region_key,
             request: WorkerRequest::RegionOcr {
                 session: sess,
                 region_page_rect: page_rect,
@@ -1277,7 +1286,8 @@ impl PdfEditorApp {
                             && !self.has_unsaved_changes()
                             && !self.editor.ime.is_composing()
                             && !self.save_coordinator.has_inflight_saves()
-                            && !self.has_inflight_png_exports();
+                            && !self.has_inflight_png_exports()
+                            && self.inflight_region_jobs.is_empty();
 
                         if let Some(next_open) = open_after {
                             if safe_to_continue {
@@ -1451,6 +1461,7 @@ impl PdfEditorApp {
                     JobKind::RegionOcr { .. },
                     WorkerResultPayload::RegionErase { block },
                 ) => {
+                    self.inflight_region_jobs.remove(&job.key);
                     let inserted = self.session.as_mut().map(|sess| {
                         let (new_id, _) = sess.insert_scan_region_block(block);
                         new_id
@@ -1468,6 +1479,7 @@ impl PdfEditorApp {
                         session_token,
                     },
                 ) => {
+                    self.inflight_region_jobs.remove(&job.key);
                     // R2-B5 & M7: Register unedited (`dirty = false`) scan block, and auto-enter editing
                     // ONLY if the user is still on `src_page` with no newer active draft!
                     let src_page = block.source.page_index();
@@ -1535,6 +1547,7 @@ impl PdfEditorApp {
                     }
                 }
                 (JobKind::RegionOcr { .. }, WorkerResultPayload::RegionOcrFailed(reason)) => {
+                    self.inflight_region_jobs.remove(&job.key);
                     self.status_banner = Some(format!("⚠ {reason}"));
                 }
                 (_, WorkerResultPayload::Error(e)) => {
@@ -1713,7 +1726,6 @@ impl PdfEditorApp {
         self.status_banner = Some("正在校验并原子写入 PDF 文件…".into());
 
         thread::spawn(move || {
-            let _inflight_guard = inflight_guard;
             let res = coord
                 .save_session_with_seq(req_seq, sess_snapshot, &dest, baseline)
                 .map_err(|e| e.to_string());
@@ -1722,6 +1734,9 @@ impl PdfEditorApp {
             } else {
                 None
             };
+            // Drop in-flight reservation BEFORE notifying UI so save-and-close doesn't count
+            // its own completed save as still active!
+            drop(inflight_guard);
             let _ = tx.send(AsyncSaveMessage::Completed {
                 doc_id,
                 request_seq: req_seq,
@@ -4928,5 +4943,16 @@ mod tests {
             crate::scheduler::is_job_result_fresh(&reg_key, &active_view),
             "M10 regression: user-requested RegionOcr job was treated as stale after unrelated revision bump!"
         );
+
+        // 10. Pending region mutation MUST block Save-and-Close continuation until settled!
+        app.inflight_region_jobs.insert(reg_key);
+        app.allow_verified_close = true;
+        assert_eq!(
+            app.evaluate_close_request(false),
+            CloseDecision::WaitInflightSave,
+            "Pending RegionOcr/Erase job must prevent premature close!"
+        );
+        app.inflight_region_jobs.remove(&reg_key);
+        app.allow_verified_close = false;
     }
 }

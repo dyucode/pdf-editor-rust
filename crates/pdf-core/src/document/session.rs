@@ -126,8 +126,8 @@ impl DocumentSession {
             blocks: next_blocks,
         });
 
-        // Prune cutoffs belonging to discarded redo branches
-        let live_revs: Vec<RevisionId> = self
+        // Prune cutoffs belonging to discarded redo branches in O(K) using a HashSet
+        let live_revs: std::collections::HashSet<RevisionId> = self
             .frozen_atlas_cutoffs
             .keys()
             .map(|(r, _)| *r)

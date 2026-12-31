@@ -10,7 +10,6 @@ use std::thread;
 use eframe::egui;
 use lopdf::Document;
 use pdf_core::content::interpreter::extract_page_box_spec;
-use pdf_core::content::xobjects::resolve_page_object_id;
 use pdf_core::content::LayoutGranularity;
 use pdf_core::document::{
     BlockEngineKind, BlockId, DocumentId, DocumentSession, RevisionId, ScanRepairParams,
@@ -26,7 +25,8 @@ use pdf_core::typography::FontCatalog;
 use pdf_core::PdfCoreError;
 
 use crate::ai_font_synth::{
-    prepare_synthesis_request_from_session, synthesize_with_config, AiFontProviderKind,
+    prepare_synthesis_request_from_session, synthesize_with_config, AiFontProviderConfig,
+    AiFontProviderKind,
 };
 use crate::canvas::{render_document_canvas, CanvasEvent, CanvasRenderContext, CanvasUiState};
 use crate::commands::{poll_global_shortcuts, ActiveTool, AppShortcut};
@@ -72,6 +72,32 @@ pub enum OpenDisposition {
     Opened,
     DeferredPendingUnsavedConfirmation,
 }
+
+fn cmd_key_prefix() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    }
+}
+
+fn cmd_shift_prefix() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘⇧"
+    } else {
+        "Ctrl+Shift+"
+    }
+}
+
+fn redo_shortcut_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘⇧Z"
+    } else {
+        "Ctrl+Y / Ctrl+Shift+Z"
+    }
+}
+
+const MAX_CACHED_PAGE_ATLASES: usize = 4;
 
 enum AsyncSaveMessage {
     Completed {
@@ -184,6 +210,7 @@ pub struct PdfEditorApp {
     pub viewport: ViewportState,
     pub last_canvas_size: egui::Vec2,
     pub last_pixels_per_point: f32,
+    pub last_max_texture_side: u32,
     pub compare_toggle_latched: bool,
     pub editor: ParagraphEditingSession,
     pub canvas_state: CanvasUiState,
@@ -202,7 +229,7 @@ pub struct PdfEditorApp {
     ai_rx: Receiver<AsyncAiSynthMessage>,
     pub inflight_ai_synth: Arc<AtomicUsize>,
     ai_synth_generation: u64,
-    cached_page_glyph_atlas: Option<((DocumentId, u32, u64), pdf_core::scan::PageGlyphAtlas)>,
+    cached_page_glyph_atlases: Vec<((DocumentId, u32, u64), pdf_core::scan::PageGlyphAtlas)>,
     requested_page_atlases: HashSet<(DocumentId, u32, u64)>,
     failed_page_atlases: HashSet<(DocumentId, u32, u64)>,
 
@@ -229,6 +256,7 @@ pub struct PdfEditorApp {
     show_signature_confirm_modal: Option<SignatureConfirmState>,
     show_unencrypted_overwrite_modal: Option<SignatureConfirmState>,
     pub show_ai_settings_modal: bool,
+    ai_settings_draft: Option<AiFontProviderConfig>,
     allow_verified_close: bool,
 }
 
@@ -266,6 +294,7 @@ impl PdfEditorApp {
             viewport: ViewportState::default(),
             last_canvas_size: egui::vec2(1160.0, 800.0),
             last_pixels_per_point: 1.25,
+            last_max_texture_side: 8192,
             compare_toggle_latched: false,
             editor: ParagraphEditingSession::default(),
             canvas_state: CanvasUiState::default(),
@@ -283,7 +312,7 @@ impl PdfEditorApp {
             ai_rx,
             inflight_ai_synth: Arc::new(AtomicUsize::new(0)),
             ai_synth_generation: 0,
-            cached_page_glyph_atlas: None,
+            cached_page_glyph_atlases: Vec::new(),
             requested_page_atlases: HashSet::new(),
             failed_page_atlases: HashSet::new(),
             scheduler: None,
@@ -306,6 +335,7 @@ impl PdfEditorApp {
             show_signature_confirm_modal: None,
             show_unencrypted_overwrite_modal: None,
             show_ai_settings_modal: false,
+            ai_settings_draft: None,
             allow_verified_close: false,
         }
     }
@@ -473,7 +503,7 @@ impl PdfEditorApp {
                 self.prewarmed_clean_surface = None;
                 self.ocr_completed_pages.clear();
                 self.ocr_inflight_pages.clear();
-                self.cached_page_glyph_atlas = None;
+                self.cached_page_glyph_atlases.clear();
                 self.requested_page_atlases.clear();
                 self.failed_page_atlases.clear();
                 self.failed_render_keys.clear();
@@ -699,14 +729,15 @@ impl PdfEditorApp {
     }
 
     pub fn evaluate_close_request(&mut self, simulated_inflight_save: bool) -> CloseDecision {
-        if self.allow_verified_close {
-            return CloseDecision::AllowImmediateClose;
-        }
+        // M3: Always protect in-flight saves & PNG exports BEFORE honoring `allow_verified_close`!
         if simulated_inflight_save
             || self.save_coordinator.has_inflight_saves()
             || self.has_inflight_png_exports()
         {
             return CloseDecision::WaitInflightSave;
+        }
+        if self.allow_verified_close {
+            return CloseDecision::AllowImmediateClose;
         }
         if self.has_unsaved_changes() {
             self.show_close_modal = true;
@@ -792,8 +823,8 @@ impl PdfEditorApp {
         })
     }
 
-    /// R2-M11: Computes DPI (in milli-DPI) for `page` guaranteed not to exceed `max_rgba_bytes`
-    /// even on 200-inch ISO poster pages, keeping total GPU usage strictly <= 248 MiB (< 256 MiB cap).
+    /// R2-M11 & M7: Computes DPI (in milli-DPI) for `page` guaranteed not to exceed `max_rgba_bytes`
+    /// OR the GPU's single-axis `last_max_texture_side` limit (prevents oversized uploads on long narrow pages!).
     fn safe_dpi_milli_for_page(&self, page: u32, desired_dpi: f64, max_rgba_bytes: usize) -> u32 {
         let (pw, ph) = self
             .page_specs
@@ -805,7 +836,10 @@ impl PdfEditorApp {
             })
             .unwrap_or((595.0, 842.0));
         let max_pixels = (max_rgba_bytes / 4).max(1) as f64;
-        let max_safe_dpi = (72.0 * (max_pixels / (pw * ph)).sqrt()).max(1.0);
+        let max_area_dpi = (72.0 * (max_pixels / (pw * ph)).sqrt()).max(1.0);
+        let max_side = self.last_max_texture_side.clamp(256, 16_384) as f64;
+        let max_side_dpi = (72.0 * max_side / pw.max(ph)).max(1.0);
+        let max_safe_dpi = max_area_dpi.min(max_side_dpi);
         ((desired_dpi.min(max_safe_dpi) * 1000.0).floor() as u32).max(1_000)
     }
 
@@ -947,10 +981,13 @@ impl PdfEditorApp {
         ppp: f32,
         scan_params_override: Option<ScanRepairParams>,
     ) {
-        let Some(sess) = self.session.clone() else {
-            return;
+        // N2: Borrow `self.session.as_ref()` during cache checks; clone ONLY when enqueuing!
+        let (doc_id, rev) = {
+            let Some(sess) = self.session.as_ref() else {
+                return;
+            };
+            (sess.doc_id, sess.current_revision())
         };
-        let rev = sess.current_revision();
         let dpi_milli = self.current_dpi_bucket(ppp);
 
         // R3-M1: Only ScannedImage blocks carry a non-zero `scan_params_hash`; NativeVector blocks ALWAYS hash to 0!
@@ -999,7 +1036,7 @@ impl PdfEditorApp {
         }
 
         let key = JobKey {
-            doc_id: sess.doc_id,
+            doc_id,
             revision: rev,
             page_index,
             generation: self.generation,
@@ -1012,6 +1049,9 @@ impl PdfEditorApp {
         if self.failed_render_keys.contains(&key) {
             return;
         }
+        let Some(sess) = self.session.clone() else {
+            return;
+        };
         let priority = if is_hover_prewarm {
             JobPriority::P1VisiblePageRender
         } else {
@@ -1149,7 +1189,8 @@ impl PdfEditorApp {
                             }
                             self.on_revision_changed();
                             self.status_banner = Some(format!(
-                                "✓ 已通过 {provider_lbl} 复现原扫描件字体风格（按 Ctrl+Z 可撤销，再次修改文字将自动恢复普通排版）"
+                                "✓ 已通过 {provider_lbl} 复现原扫描件字体风格（按 {}Z 可撤销，再次修改文字将自动恢复普通排版）",
+                                cmd_key_prefix()
                             ));
                         }
                         Err(err) => {
@@ -1227,14 +1268,16 @@ impl PdfEditorApp {
                             outcome.bytes_written as f64 / 1024.0
                         ));
 
-                        // R2-B3: Only execute deferred open/close continuation if NO newer revision,
-                        // draft edit, or IME composition occurred while the async save was in flight!
+                        // R2-B3 & M3: Only execute deferred open/close continuation if NO newer revision,
+                        // draft edit, IME composition, or other in-flight save/PNG export exists!
                         let safe_to_continue = self
                             .session
                             .as_ref()
                             .is_some_and(|s| s.doc_id == doc_id && s.current_revision() == expected_revision)
                             && !self.has_unsaved_changes()
-                            && !self.editor.ime.is_composing();
+                            && !self.editor.ime.is_composing()
+                            && !self.save_coordinator.has_inflight_saves()
+                            && !self.has_inflight_png_exports();
 
                         if let Some(next_open) = open_after {
                             if safe_to_continue {
@@ -1390,6 +1433,13 @@ impl PdfEditorApp {
                         }
                     }
                 }
+                (JobKind::PageOcr, WorkerResultPayload::OcrFailed(reason)) => {
+                    // N4: Do NOT mark failed page as completed so user can distinguish blank vs error and retry!
+                    self.ocr_inflight_pages.remove(&job.key.page_index);
+                    self.status_banner = Some(format!(
+                        "⚠ 本页自动离线 OCR 失败：{reason}（切页或重开后将自动重试，也可使用框选识别/擦除）"
+                    ));
+                }
                 (JobKind::PageOcr, WorkerResultPayload::OcrUnavailable(reason)) => {
                     self.ocr_inflight_pages.remove(&job.key.page_index);
                     self.ocr_completed_pages.insert(job.key.page_index);
@@ -1465,8 +1515,20 @@ impl PdfEditorApp {
                             s.doc_id == job.key.doc_id && s.ocr_atlas_generation() == atlas_gen
                         });
                     if is_latest_gen {
-                        self.cached_page_glyph_atlas =
-                            Some(((job.key.doc_id, job.key.page_index, atlas_gen), atlas));
+                        let cache_key = (job.key.doc_id, job.key.page_index, atlas_gen);
+                        self.cached_page_glyph_atlases.retain(|(k, _)| *k != cache_key);
+                        self.cached_page_glyph_atlases.push((cache_key, atlas));
+                        while self.cached_page_glyph_atlases.len() > MAX_CACHED_PAGE_ATLASES {
+                            // N3: Prefer evicting an off-screen page entry rather than the active page!
+                            let evict_idx = self
+                                .cached_page_glyph_atlases
+                                .iter()
+                                .position(|((d, p, _), _)| {
+                                    *d != job.key.doc_id || *p != self.current_page
+                                })
+                                .unwrap_or(0);
+                            self.cached_page_glyph_atlases.remove(evict_idx);
+                        }
                         if self.editor.is_active() && self.editor.page_index == job.key.page_index {
                             self.editor.invalidate_preview_texture();
                         }
@@ -1641,14 +1703,17 @@ impl PdfEditorApp {
             None
         };
         let coord = self.save_coordinator.clone();
-        // B1: Allocate monotonic request sequence synchronously on the UI thread!
+        // B1 & M3: Allocate monotonic request sequence AND reserve in-flight save guard synchronously
+        // on the UI thread BEFORE spawning the background worker!
         let req_seq = coord.allocate_request_seq();
+        let inflight_guard = coord.begin_inflight_save_guard();
         let tx = self.save_tx.clone();
         let doc_id = sess_snapshot.doc_id;
         let expected_revision = sess_snapshot.current_revision();
         self.status_banner = Some("正在校验并原子写入 PDF 文件…".into());
 
         thread::spawn(move || {
+            let _inflight_guard = inflight_guard;
             let res = coord
                 .save_session_with_seq(req_seq, sess_snapshot, &dest, baseline)
                 .map_err(|e| e.to_string());
@@ -1673,6 +1738,7 @@ impl PdfEditorApp {
 
     fn trigger_ai_font_synthesis(&mut self, ctx: &egui::Context) {
         if self.prefs.ai_font_provider.kind == AiFontProviderKind::Disabled {
+            self.ai_settings_draft = Some(self.prefs.ai_font_provider.clone());
             self.show_ai_settings_modal = true;
             self.status_banner = Some(
                 "请先选择本地模型服务或配置外部大模型 API 接口，保存后即可一键复现原扫描字体".into(),
@@ -1892,7 +1958,7 @@ impl PdfEditorApp {
                 ui.horizontal_centered(|ui| {
                     if ui
                         .button("打开")
-                        .on_hover_text("打开本地 PDF 文档 (Ctrl+O)")
+                        .on_hover_text(format!("打开本地 PDF 文档 ({}O)", cmd_key_prefix()))
                         .clicked()
                     {
                         self.request_open_document(PendingOpenRequest::PickFileDialog);
@@ -1901,7 +1967,7 @@ impl PdfEditorApp {
                     let has_doc = self.session.is_some();
                     if ui
                         .add_enabled(has_doc, egui::Button::new("保存"))
-                        .on_hover_text("保存修改 (Ctrl+S)")
+                        .on_hover_text(format!("保存修改 ({}S)", cmd_key_prefix()))
                         .clicked()
                     {
                         self.trigger_save(false, false, None, &ctx);
@@ -1923,14 +1989,14 @@ impl PdfEditorApp {
 
                     if ui
                         .add_enabled(can_undo, egui::Button::new("撤销"))
-                        .on_hover_text("撤销 (Ctrl+Z)")
+                        .on_hover_text(format!("撤销 ({}Z)", cmd_key_prefix()))
                         .clicked()
                     {
                         self.perform_undo();
                     }
                     if ui
                         .add_enabled(can_redo, egui::Button::new("重做"))
-                        .on_hover_text("重做 (Ctrl+Y / Ctrl+Shift+Z)")
+                        .on_hover_text(format!("重做 ({})", redo_shortcut_hint()))
                         .clicked()
                     {
                         self.perform_redo();
@@ -2018,6 +2084,7 @@ impl PdfEditorApp {
                                 .clicked()
                             {
                                 ui.close();
+                                self.ai_settings_draft = Some(self.prefs.ai_font_provider.clone());
                                 self.show_ai_settings_modal = true;
                             }
                             ui.separator();
@@ -2039,7 +2106,10 @@ impl PdfEditorApp {
 
                         ui.add_enabled_ui(has_doc, |ui| {
                             ui.menu_button("导出 ▾", |ui| {
-                                if ui.button("另存为 PDF… (Ctrl+Shift+S)").clicked() {
+                                if ui
+                                    .button(format!("另存为 PDF… ({}S)", cmd_shift_prefix()))
+                                    .clicked()
+                                {
                                     ui.close();
                                     self.trigger_save(true, false, None, &ctx);
                                 }
@@ -2204,7 +2274,10 @@ impl PdfEditorApp {
                             }
                             if ui
                                 .button(format!("{:.0}%", self.viewport.zoom * 100.0))
-                                .on_hover_text("点击重置为 100% 实际大小并居中 (Ctrl+0)")
+                                .on_hover_text(format!(
+                                    "点击重置为 100% 实际大小并居中 ({}0)",
+                                    cmd_key_prefix()
+                                ))
                                 .clicked()
                             {
                                 self.viewport.set_zoom_around_center(1.0, csize, pw, ph);
@@ -2882,7 +2955,13 @@ impl PdfEditorApp {
         }
 
         if self.show_ai_settings_modal {
-            let mut close_settings = false;
+            // M9: Edit an isolated draft copy so 「取消」 genuinely discards unsaved changes!
+            let mut draft = self
+                .ai_settings_draft
+                .take()
+                .unwrap_or_else(|| self.prefs.ai_font_provider.clone());
+            let mut save_and_close = false;
+            let mut cancel_and_close = false;
             egui::Window::new("AI 字体复现接口设置")
                 .order(egui::Order::Foreground)
                 .collapsible(false)
@@ -2899,7 +2978,7 @@ impl PdfEditorApp {
                     );
                     ui.add_space(8.0);
 
-                    let cur_kind = self.prefs.ai_font_provider.kind;
+                    let cur_kind = draft.kind;
                     for candidate in [
                         AiFontProviderKind::Disabled,
                         AiFontProviderKind::LocalHttp,
@@ -2910,13 +2989,11 @@ impl PdfEditorApp {
                             .radio(cur_kind == candidate, candidate.label())
                             .clicked()
                         {
-                            self.prefs
-                                .ai_font_provider
-                                .apply_preset_if_switching(candidate);
+                            draft.apply_preset_if_switching(candidate);
                         }
                     }
 
-                    if self.prefs.ai_font_provider.kind != AiFontProviderKind::Disabled {
+                    if draft.kind != AiFontProviderKind::Disabled {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
@@ -2927,59 +3004,48 @@ impl PdfEditorApp {
                             .show(ui, |ui| {
                                 ui.label("接口地址 (URL):");
                                 ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.prefs.ai_font_provider.endpoint_url,
-                                    )
-                                    .desired_width(330.0),
+                                    egui::TextEdit::singleline(&mut draft.endpoint_url)
+                                        .desired_width(330.0),
                                 );
                                 ui.end_row();
 
                                 ui.label("模型名称 (Model):");
                                 ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.prefs.ai_font_provider.model_name,
-                                    )
-                                    .desired_width(330.0),
+                                    egui::TextEdit::singleline(&mut draft.model_name)
+                                        .desired_width(330.0),
                                 );
                                 ui.end_row();
 
                                 ui.label("API Key:");
                                 ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.prefs.ai_font_provider.api_key,
-                                    )
-                                    .password(true)
-                                    .hint_text(
-                                        if self.prefs.ai_font_provider.kind
-                                            == AiFontProviderKind::LocalHttp
-                                        {
-                                            "本地无鉴权服务可留空"
-                                        } else {
-                                            "请输入 API Key（仅按需请求时使用）"
-                                        },
-                                    )
-                                    .desired_width(330.0),
+                                    egui::TextEdit::singleline(&mut draft.api_key)
+                                        .password(true)
+                                        .hint_text(
+                                            if draft.kind == AiFontProviderKind::LocalHttp {
+                                                "本地无鉴权服务可留空"
+                                            } else {
+                                                "请输入 API Key（仅按需请求时使用）"
+                                            },
+                                        )
+                                        .desired_width(330.0),
                                 );
                                 ui.end_row();
 
                                 ui.label("请求超时 (秒):");
-                                ui.add(egui::Slider::new(
-                                    &mut self.prefs.ai_font_provider.timeout_secs,
-                                    10..=300,
-                                ));
+                                ui.add(egui::Slider::new(&mut draft.timeout_secs, 10..=300));
                                 ui.end_row();
                             });
 
                         ui.add_space(6.0);
                         ui.checkbox(
-                            &mut self.prefs.ai_font_provider.persist_api_key,
-                            "在本机配置文件中记住 API Key（取消勾选则仅本次运行期间有效）",
+                            &mut draft.persist_api_key,
+                            "在本机配置文件（明文，仅限当前用户权限）中记住 API Key（取消勾选则仅本次运行有效）",
                         );
 
-                        if self.prefs.ai_font_provider.kind == AiFontProviderKind::LocalHttp {
+                        if draft.kind == AiFontProviderKind::LocalHttp {
                             ui.checkbox(
-                                &mut self.prefs.ai_font_provider.allow_lan_local_http,
-                                "允许连接局域网推理节点（默认仅允许本机 127.0.0.1 / localhost）",
+                                &mut draft.allow_lan_local_http,
+                                "允许连接局域网私有内网推理节点（仅限 10.x / 172.16-31.x / 192.168.x / .local）",
                             );
                             ui.add_space(4.0);
                             ui.label(
@@ -3001,19 +3067,24 @@ impl PdfEditorApp {
                                     .color(egui::Color32::WHITE),
                             )
                             .clicked()
-                            || ui.button("确定").clicked()
                         {
-                            save_user_preferences(&self.prefs);
-                            close_settings = true;
+                            save_and_close = true;
                         }
-                        if ui.button("关闭").clicked() {
-                            save_user_preferences(&self.prefs);
-                            close_settings = true;
+                        if ui.button("取消").clicked() {
+                            cancel_and_close = true;
                         }
                     });
                 });
-            if close_settings {
+            if save_and_close {
+                self.prefs.ai_font_provider = draft;
+                save_user_preferences(&self.prefs);
                 self.show_ai_settings_modal = false;
+                self.ai_settings_draft = None;
+            } else if cancel_and_close {
+                self.show_ai_settings_modal = false;
+                self.ai_settings_draft = None;
+            } else {
+                self.ai_settings_draft = Some(draft);
             }
         }
 
@@ -3049,6 +3120,10 @@ impl PdfEditorApp {
     pub fn render_workspace_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.last_pixels_per_point = ctx.pixels_per_point().clamp(0.5, 4.0);
+        let reported_max_tex = ctx.input(|i| i.max_texture_side as u32);
+        if reported_max_tex >= 256 {
+            self.last_max_texture_side = reported_max_tex;
+        }
         self.poll_worker_results(&ctx);
 
         if self.theme_pref == ThemePreference::System {
@@ -3140,7 +3215,8 @@ impl PdfEditorApp {
                         .get(&(self.current_page, rev, target_dpi))
                         .is_none()
                     {
-                        if let Some(sess) = self.session.clone() {
+                        // N2: Borrow first when checking failed/in-flight caches; clone only on enqueue!
+                        let should_enqueue = self.session.as_ref().and_then(|sess| {
                             let render_key = JobKey {
                                 doc_id: sess.doc_id,
                                 revision: rev,
@@ -3152,27 +3228,37 @@ impl PdfEditorApp {
                                 },
                             };
                             if !self.failed_render_keys.contains(&render_key)
-                                && self.requested_page_renders.insert((
+                                && !self.requested_page_renders.contains(&(
                                     self.current_page,
                                     rev,
                                     target_dpi,
                                 ))
                             {
-                                self.enqueue_scheduled_job(ScheduledJob {
-                                    priority: JobPriority::P1VisiblePageRender,
-                                    key: render_key,
-                                    request: WorkerRequest::FullPageRender {
-                                        session: sess,
-                                        dpi: target_dpi as f32 / 1000.0,
-                                        original: false,
-                                    },
-                                });
+                                Some((render_key, sess.clone()))
+                            } else {
+                                None
                             }
+                        });
+                        if let Some((render_key, sess)) = should_enqueue {
+                            self.requested_page_renders.insert((
+                                self.current_page,
+                                rev,
+                                target_dpi,
+                            ));
+                            self.enqueue_scheduled_job(ScheduledJob {
+                                priority: JobPriority::P1VisiblePageRender,
+                                key: render_key,
+                                request: WorkerRequest::FullPageRender {
+                                    session: sess,
+                                    dpi: target_dpi as f32 / 1000.0,
+                                    original: false,
+                                },
+                            });
                         }
                     }
 
-                    // R3-N2: Borrow `self.session.as_ref()` when checking cache keys & eligibility;
-                    // clone `DocumentSession` ONLY on cache miss when enqueuing a new background job!
+                    // R3-N2 & N3: Borrow `self.session.as_ref()` when checking cache keys & eligibility;
+                    // look up inside bounded multi-page atlas cache!
                     if self.editor.is_active()
                         && self.editor.engine == BlockEngineKind::ScannedImage
                         && self.editor.draft_scan_params.prefer_same_page_glyphs
@@ -3183,9 +3269,9 @@ impl PdfEditorApp {
                             let atlas_gen = sess.ocr_atlas_generation();
                             let cache_key = (sess.doc_id, self.current_page, atlas_gen);
                             let hit = self
-                                .cached_page_glyph_atlas
-                                .as_ref()
-                                .is_some_and(|(k, _)| *k == cache_key);
+                                .cached_page_glyph_atlases
+                                .iter()
+                                .any(|(k, _)| *k == cache_key);
                             if !hit
                                 && !self.failed_page_atlases.contains(&cache_key)
                                 && !self.requested_page_atlases.contains(&cache_key)
@@ -3249,11 +3335,12 @@ impl PdfEditorApp {
                     let input_blocked = self.has_blocking_modal();
                     let ai_badge = self.prefs.ai_font_provider.kind.short_badge();
                     let ai_inflight = self.inflight_ai_synth.load(Ordering::SeqCst) > 0;
-                    let page_atlas_ref = self.cached_page_glyph_atlas.as_ref().and_then(|(k, a)| {
-                        let expected_key = self.session.as_ref().map(|s| {
-                            (s.doc_id, self.current_page, s.ocr_atlas_generation())
-                        });
-                        (Some(*k) == expected_key).then_some(a)
+                    let page_atlas_ref = self.session.as_ref().and_then(|s| {
+                        let expected_key = (s.doc_id, self.current_page, s.ocr_atlas_generation());
+                        self.cached_page_glyph_atlases
+                            .iter()
+                            .find(|(k, _)| *k == expected_key)
+                            .map(|(_, a)| a)
                     });
                     let canvas_events = {
                         let sess_mut = self.session.as_mut().unwrap();
@@ -3316,6 +3403,7 @@ impl PdfEditorApp {
                                 self.trigger_ai_font_synthesis(&ctx);
                             }
                             CanvasEvent::OpenAiFontSettings => {
+                                self.ai_settings_draft = Some(self.prefs.ai_font_provider.clone());
                                 self.show_ai_settings_modal = true;
                             }
                             CanvasEvent::StatusNotice(msg) => {
@@ -3349,20 +3437,24 @@ fn ellipsize_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn extract_all_page_specs(doc_opt: Option<&Document>, page_count: u32) -> Vec<PageBoxSpec> {
+    let default_spec = PageBoxSpec {
+        media_box: RectPt::new(0.0, 0.0, 595.0, 842.0),
+        crop_box: None,
+        rotation: PageRotation::Deg0,
+        user_unit: 1.0,
+    };
+    let Some(d) = doc_opt else {
+        return vec![default_spec; page_count as usize];
+    };
+    // M8: Enumerate `d.get_pages()` ONCE in O(N) instead of calling `resolve_page_object_id` per page!
+    let page_ids: Vec<_> = d.get_pages().into_values().collect();
     let mut out = Vec::with_capacity(page_count as usize);
-    for p in 0..page_count {
-        let spec = doc_opt
-            .and_then(|d| {
-                resolve_page_object_id(d, p)
-                    .ok()
-                    .map(|pid| extract_page_box_spec(d, pid))
-            })
-            .unwrap_or(PageBoxSpec {
-                media_box: RectPt::new(0.0, 0.0, 595.0, 842.0),
-                crop_box: None,
-                rotation: PageRotation::Deg0,
-                user_unit: 1.0,
-            });
+    for p in 0..page_count as usize {
+        let spec = page_ids
+            .get(p)
+            .copied()
+            .map(|pid| extract_page_box_spec(d, pid))
+            .unwrap_or(default_spec);
         out.push(spec);
     }
     out
@@ -4238,15 +4330,20 @@ mod tests {
         );
         app.editor.cancel_draft();
 
-        // 5. R2-M3: In-flight PNG export MUST block immediate window close, and atomic PNG helper works cleanly!
+        // 5. R2-M3 & M3: In-flight PNG export MUST block immediate window close even if `allow_verified_close == true`!
+        app.allow_verified_close = true;
         app.inflight_png_exports.store(1, Ordering::SeqCst);
         assert_eq!(
             app.evaluate_close_request(false),
             CloseDecision::WaitInflightSave,
-            "R2-M3 failure: window close did not wait for in-flight PNG export!"
+            "M3 regression: allow_verified_close bypassed active PNG export protection!"
         );
         app.inflight_png_exports.store(0, Ordering::SeqCst);
-        let bad_png_dest = PathBuf::from("Z:\\nonexistent_dir_r2_m3_999999\\out.png");
+        app.allow_verified_close = false;
+        // N1: Use platform-native temp_dir child instead of Windows-only `Z:\...` path!
+        let bad_png_dest = std::env::temp_dir()
+            .join(format!("pdf_editor_nonexistent_dir_r2_m3_{}", std::process::id()))
+            .join("out.png");
         assert!(atomic_write_bytes_to_path(&bad_png_dest, b"PNGDATA").is_err());
 
         // 6. R2-M4: Password dialog MUST preserve initial on-disk fingerprint captured when bytes were first read!
@@ -4747,12 +4844,12 @@ mod tests {
         // Trigger provisional backdrop + live glyph rendering so `preview_tex` is populated
         app.editor
             .handle_text_insert("0", 12.0, &mut app.catalog);
-        app.cached_page_glyph_atlas = None;
+        app.cached_page_glyph_atlases.clear();
         let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
             app.render_workspace_ui(ui);
         });
         assert!(
-            app.cached_page_glyph_atlas.is_none(),
+            app.cached_page_glyph_atlases.is_empty(),
             "R2-M5 regression: render_workspace_ui synchronously rendered full PDF page on the UI thread!"
         );
         let hash_before_atlas = app
@@ -4764,7 +4861,8 @@ mod tests {
         let cur_atlas_gen = app.session.as_ref().unwrap().ocr_atlas_generation();
         let mut atlas_g1 = pdf_core::scan::PageGlyphAtlas::default();
         atlas_g1.generation = cur_atlas_gen;
-        app.cached_page_glyph_atlas = Some(((scan_doc_id, 0, cur_atlas_gen), atlas_g1));
+        app.cached_page_glyph_atlases
+            .push(((scan_doc_id, 0, cur_atlas_gen), atlas_g1));
         let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
             app.render_workspace_ui(ui);
         });
@@ -4784,7 +4882,8 @@ mod tests {
         assert!(next_atlas_gen > cur_atlas_gen);
         let mut atlas_g2 = pdf_core::scan::PageGlyphAtlas::default();
         atlas_g2.generation = next_atlas_gen;
-        app.cached_page_glyph_atlas = Some(((scan_doc_id, 0, next_atlas_gen), atlas_g2));
+        app.cached_page_glyph_atlases
+            .push(((scan_doc_id, 0, next_atlas_gen), atlas_g2));
         let _ = ctx.run_ui(make_raw_input(1100.0, 760.0), |ui| {
             app.render_workspace_ui(ui);
         });
@@ -4792,6 +4891,42 @@ mod tests {
         assert_ne!(
             hash_gen2, hash_gen1,
             "R2-M4 regression: advancing PageGlyphAtlas generation did not invalidate paragraph preview texture!"
+        );
+
+        // 8. M7: Long narrow 12,000 x 300 pt page MUST clamp DPI to stay within GPU single-axis texture limit (<= 8192 px)!
+        app.last_max_texture_side = 8192;
+        app.page_specs = vec![PageBoxSpec {
+            media_box: RectPt::new(0.0, 0.0, 12_000.0, 300.0),
+            crop_box: None,
+            rotation: PageRotation::Deg0,
+            user_unit: 1.0,
+        }];
+        let safe_dpi_milli = app.safe_dpi_milli_for_page(0, 72.0, 28 * 1024 * 1024);
+        let px_w = (12_000.0 * (safe_dpi_milli as f64 / 1000.0) / 72.0).ceil();
+        assert!(
+            px_w <= 8192.0,
+            "M7 regression: 12,000 x 300 pt page DPI {safe_dpi_milli} mDPI produced width {px_w}px > 8192!"
+        );
+
+        // 9. M10: Rapid consecutive `RegionOcr` jobs MUST remain fresh across intervening document revisions!
+        let reg_key = JobKey {
+            doc_id: scan_doc_id,
+            revision: RevisionId(0),
+            page_index: 0,
+            generation: app.generation,
+            kind: JobKind::RegionOcr {
+                region_hash: 42,
+                session_token: 1,
+            },
+        };
+        let active_view = ActiveViewIdentity {
+            doc_id: scan_doc_id,
+            revision: RevisionId(99),
+            min_generation: app.generation,
+        };
+        assert!(
+            crate::scheduler::is_job_result_fresh(&reg_key, &active_view),
+            "M10 regression: user-requested RegionOcr job was treated as stale after unrelated revision bump!"
         );
     }
 }

@@ -189,8 +189,16 @@ pub fn save_user_preferences(prefs: &UserPreferences) {
         return;
     };
     if fs::create_dir_all(&dir).is_ok() {
+        let dest = dir.join("preferences.json");
         if let Ok(json) = serialize_preferences_for_disk(prefs) {
-            let _ = fs::write(dir.join("preferences.json"), json);
+            if fs::write(&dest, json).is_ok() {
+                // M9: Restrict preferences file permissions to owner read/write on Unix/macOS
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
     }
 }

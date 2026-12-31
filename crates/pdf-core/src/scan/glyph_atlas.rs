@@ -711,4 +711,215 @@ mod tests {
             "R3-M2 regression: subsequent OCR registration silently altered materialized bytes of already-saved revision!"
         );
     }
+
+    #[test]
+    fn test_codex_b1_m1_m2_insert_new_block_unrelated_page_and_ocr_dedup() {
+        let mut catalog = FontCatalog::load_essential_system_fonts(None);
+        let page_rgb = RgbImage::from_pixel(600, 300, Rgb([246, 244, 239]));
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let im_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => 600, "Height" => 300,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+            },
+            page_rgb.as_raw().clone(),
+        ));
+        let res_id = doc.add_object(dictionary! { "XObject" => dictionary! { "Im0" => im_id } });
+        let c_id = doc.add_object(Stream::new(
+            lopdf::Dictionary::new(),
+            Content {
+                operations: vec![
+                    Operation::new("q", vec![]),
+                    Operation::new("cm", vec![300.into(), 0.into(), 0.into(), 150.into(), 0.into(), 0.into()]),
+                    Operation::new("Do", vec![Object::Name(b"Im0".to_vec())]),
+                    Operation::new("Q", vec![]),
+                ],
+            }
+            .encode()
+            .unwrap(),
+        ));
+        let p0_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 150.into()],
+            "Resources" => res_id, "Contents" => c_id,
+        });
+        let p1_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 300.into(), 150.into()],
+            "Resources" => res_id, "Contents" => c_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p0_id.into(), p1_id.into()], "Count" => 2 }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let make_scan_blk = |id: u64, page: u32, rect: RectPt, txt: &str| {
+            let content = BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: txt.into(),
+                    font_family: "Arial".into(),
+                    font_size_pt: 16.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.2,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            };
+            EditableBlock {
+                id: BlockId(id),
+                engine: BlockEngineKind::ScannedImage,
+                capability: EditCapability::ScanEditable,
+                source: SourceAnchor::ScanRegion {
+                    page_index: page,
+                    original_bounds: rect,
+                    hidden_ocr_glyph_ids: vec![],
+                    ocr_confidence: 0.99,
+                },
+                original_content: content.clone(),
+                original_geometry: ParagraphGeometry::from_page_rect(rect),
+                current: content,
+                geometry: ParagraphGeometry::from_page_rect(rect),
+                scan_params: ScanRepairParams::default(),
+                synthesized_patch: None,
+                z_order: id,
+                dirty: false,
+                version: 0,
+            }
+        };
+
+        let r0 = RectPt::new(20.0, 20.0, 110.0, 46.0);
+        let r_sibling = RectPt::new(20.0, 80.0, 110.0, 106.0);
+        let r_p1 = RectPt::new(20.0, 20.0, 110.0, 46.0);
+        let mut sess = DocumentSession::new(
+            DocumentId(910),
+            pdf_bytes,
+            vec![
+                make_scan_blk(1, 0, r0, "1111"),
+                make_scan_blk(2, 0, r_sibling, "2222"),
+                make_scan_blk(3, 1, r_p1, "PAGE2"),
+            ],
+        );
+
+        // R1: Edit page 0 scan block with `prefer_same_page_glyphs = true` (freezes page 0 cutoff at ID 2).
+        let _r1 = sess
+            .commit_block_edit(
+                BlockId(1),
+                BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: "99".into(),
+                        font_family: "Arial".into(),
+                        font_size_pt: 16.0,
+                        color: ColorRgba::BLACK,
+                        bold: false,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.2,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                },
+                ParagraphGeometry::from_page_rect(r0),
+                Some(ScanRepairParams {
+                    prefer_same_page_glyphs: true,
+                    scan_realism: 0.0,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+
+        // B1: Add an unrelated native text block (`insert_new_block`) -> R2 MUST inherit page 0's frozen cutoff!
+        let (_, r2) = sess.insert_new_block(
+            0,
+            BlockEngineKind::NativeVector,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "Added Note".into(),
+                    font_family: "Arial".into(),
+                    font_size_pt: 12.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.2,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            ParagraphGeometry::from_page_rect(RectPt::new(150.0, 20.0, 260.0, 42.0)),
+        );
+        sess.mark_saved(r2);
+        let r2_bytes_before = materialize_revision(&sess, r2, &mut catalog, None).unwrap();
+
+        // Now register a new OCR block containing "9999" on page 0 WITHOUT creating a revision
+        let r_new_nine = RectPt::new(150.0, 80.0, 240.0, 106.0);
+        let new_nine_id = sess.register_unedited_scan_region_block(make_scan_blk(0, 0, r_new_nine, "9999"));
+        let eligible_r2: Vec<u64> = sess
+            .atlas_source_blocks_at_revision(r2, 0)
+            .into_iter()
+            .map(|b| b.id.0)
+            .collect();
+        assert!(
+            !eligible_r2.contains(&new_nine_id.0),
+            "B1 regression: insert_new_block dropped page 0 frozen atlas cutoff (eligible={eligible_r2:?})"
+        );
+        let r2_bytes_after = materialize_revision(&sess, r2, &mut catalog, None).unwrap();
+        assert_eq!(
+            r2_bytes_before, r2_bytes_after,
+            "B1 regression: saved R2 materialized bytes changed after later OCR discovery!"
+        );
+
+        // M1: Edit an unrelated block on page 1 -> R3 MUST still keep page 0's cutoff at ID 2 (NOT admit `new_nine_id`)!
+        let r3 = sess
+            .commit_block_edit(
+                BlockId(3),
+                BlockContent::Text {
+                    spans: vec![RichSpan {
+                        text: "PAGE2-EDITED".into(),
+                        font_family: "Arial".into(),
+                        font_size_pt: 16.0,
+                        color: ColorRgba::BLACK,
+                        bold: false,
+                        italic: false,
+                    }],
+                    line_height_factor: 1.2,
+                    alignment: TextAlignment::Left,
+                    auto_shrink: false,
+                },
+                ParagraphGeometry::from_page_rect(r_p1),
+                None,
+            )
+            .unwrap();
+        let eligible_r3: Vec<u64> = sess
+            .atlas_source_blocks_at_revision(r3, 0)
+            .into_iter()
+            .map(|b| b.id.0)
+            .collect();
+        assert!(
+            !eligible_r3.contains(&new_nine_id.0),
+            "M1 regression: editing page 1 silently refreshed page 0's frozen atlas cutoff (eligible={eligible_r3:?})"
+        );
+
+        // M2: Re-running `populate_detected_scan_blocks` with an overlapping clean frozen OCR block (`r_sibling`)
+        // MUST NOT duplicate `BlockId(2)`!
+        sess.populate_detected_scan_blocks(
+            0,
+            vec![make_scan_blk(999, 0, r_sibling, "2222")],
+            None,
+        );
+        let overlapping_sibling_count = sess
+            .blocks_on_page(0)
+            .into_iter()
+            .filter(|b| b.geometry.page_bounds().intersects(&r_sibling))
+            .count();
+        assert_eq!(
+            overlapping_sibling_count, 1,
+            "M2 regression: populate_detected_scan_blocks duplicated a clean frozen OCR block (count={overlapping_sibling_count})!"
+        );
+    }
 }

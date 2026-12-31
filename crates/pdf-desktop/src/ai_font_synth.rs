@@ -299,6 +299,30 @@ fn is_loopback_host(host: &str) -> bool {
     h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1"
 }
 
+/// Returns true strictly for private/link-local LAN hosts (RFC 1918 IPv4, IPv4 link-local,
+/// IPv6 ULA/link-local, `.local`/`.lan`, or single-label intranet hostnames), rejecting public
+/// hosts so `allow_lan_local_http` never admits arbitrary public plain-HTTP servers (fixes M5).
+fn is_private_lan_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                    || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            }
+        };
+    }
+    let lc = h.to_ascii_lowercase();
+    if lc == "localhost" || lc.ends_with(".local") || lc.ends_with(".lan") {
+        return true;
+    }
+    // Single-label intranet hostname (no dots)
+    !lc.contains('.') && !lc.is_empty()
+}
+
 fn validate_provider_endpoint(
     kind: AiFontProviderKind,
     raw_url: &str,
@@ -343,10 +367,17 @@ fn validate_provider_endpoint(
     match kind {
         AiFontProviderKind::Disabled => Err("AI 接口未启用".into()),
         AiFontProviderKind::LocalHttp => {
-            if !loopback && !allow_lan_local {
-                return Err(
-                    "本地模型默认仅允许连接本机回环地址 (127.0.0.1 / localhost)；如需连接局域网推理机，请在设置中勾选「允许局域网推理节点」".into(),
-                );
+            if !loopback {
+                if !allow_lan_local {
+                    return Err(
+                        "本地模型默认仅允许连接本机回环地址 (127.0.0.1 / localhost)；如需连接局域网推理机，请在设置中勾选「允许局域网推理节点」".into(),
+                    );
+                }
+                if !is_private_lan_host(host) {
+                    return Err(
+                        "「允许局域网推理节点」仅放行私有内网地址 (10.x / 172.16-31.x / 192.168.x / .local / .lan)，禁止向公网明文地址发送扫描文档".into(),
+                    );
+                }
             }
             Ok(trimmed.to_string())
         }
@@ -489,9 +520,10 @@ fn decode_and_normalize_response_image_with_framing(
         return Err(format!("{provider_label} 返回的图像尺寸过小 ({src_w}x{src_h})"));
     }
 
-    // R2-M2 & R3-M1: When we sent a padded 3:2 / 2:3 studio-matte framing canvas, treat framed
+    // R2-M2, R3-M1 & M6: When we sent a padded 3:2 / 2:3 studio-matte framing canvas, treat framed
     // decoding as a strict protocol — require the returned canvas to match the framing aspect
-    // (within rounding tolerance 1.12x) and extract the inner strip; NEVER fall through uncropped!
+    // (tight rounding tolerance 1.04x) and use conservative inward edge rounding (`ceil` start,
+    // `floor` end) so zero matte or border pixels can leak even under fractional scaling!
     if let Some(fr) = framing {
         let raw_aspect = src_w as f64 / src_h as f64;
         let canvas_aspect = fr.canvas_w as f64 / fr.canvas_h.max(1) as f64;
@@ -500,25 +532,25 @@ fn decode_and_normalize_response_image_with_framing(
         } else {
             canvas_aspect / raw_aspect.max(1e-4)
         };
-        if canvas_ratio > 1.12 {
+        if canvas_ratio > 1.04 {
             return Err(format!(
                 "{provider_label} 返回画布比例 ({src_w}x{src_h}) 与请求的 {} 适配画布不符，已拒绝带衬垫灰边贴图",
                 fr.gemini_aspect_ratio
             ));
         }
-        let nx = fr.pad_x as f64 / fr.canvas_w.max(1) as f64;
-        let ny = fr.pad_y as f64 / fr.canvas_h.max(1) as f64;
-        let nw = fr.placed_w as f64 / fr.canvas_w.max(1) as f64;
-        let nh = fr.placed_h as f64 / fr.canvas_h.max(1) as f64;
-        let cx = ((nx * src_w as f64).round() as u32).min(src_w.saturating_sub(2));
-        let cy = ((ny * src_h as f64).round() as u32).min(src_h.saturating_sub(2));
-        let cw = ((nw * src_w as f64).round() as u32)
-            .max(2)
-            .min(src_w.saturating_sub(cx));
-        let ch = ((nh * src_h as f64).round() as u32)
-            .max(2)
-            .min(src_h.saturating_sub(cy));
-        dyn_img = dyn_img.crop_imm(cx, cy, cw, ch);
+        let nx0 = fr.pad_x as f64 / fr.canvas_w.max(1) as f64;
+        let ny0 = fr.pad_y as f64 / fr.canvas_h.max(1) as f64;
+        let nx1 = (fr.pad_x + fr.placed_w) as f64 / fr.canvas_w.max(1) as f64;
+        let ny1 = (fr.pad_y + fr.placed_h) as f64 / fr.canvas_h.max(1) as f64;
+        let cx0 = ((nx0 * src_w as f64).ceil() as u32).min(src_w.saturating_sub(2));
+        let cy0 = ((ny0 * src_h as f64).ceil() as u32).min(src_h.saturating_sub(2));
+        let cx1 = ((nx1 * src_w as f64).floor() as u32)
+            .clamp(cx0.saturating_add(2), src_w);
+        let cy1 = ((ny1 * src_h as f64).floor() as u32)
+            .clamp(cy0.saturating_add(2), src_h);
+        let cw = cx1.saturating_sub(cx0).max(2);
+        let ch = cy1.saturating_sub(cy0).max(2);
+        dyn_img = dyn_img.crop_imm(cx0, cy0, cw, ch);
         src_w = dyn_img.width();
         src_h = dyn_img.height();
     }
@@ -1467,6 +1499,86 @@ mod tests {
             assert!(
                 px[0] >= 245 && px[1] >= 243,
                 "R3-M1: gray matte pixel {px:?} leaked into extracted vertical strip!"
+            );
+        }
+    }
+
+    #[test]
+    fn test_codex_m5_m6_lan_private_only_and_fractional_crop_zero_matte_leak() {
+        let png_in = make_sample_png(202, 100, [252, 249, 240, 255]);
+        let req = FontSynthesisRequest {
+            reference_crop_png: png_in.clone(),
+            clean_background_png: png_in,
+            source_text: "2024".into(),
+            target_text: "2026".into(),
+            target_width_px: 202,
+            target_height_px: 100,
+        };
+
+        // M5: Even with `allow_lan_local_http = true`, public HTTP hosts MUST be rejected!
+        let public_cfg = AiFontProviderConfig {
+            kind: AiFontProviderKind::LocalHttp,
+            endpoint_url: "http://example.com:8090/v1/synthesize-font".into(),
+            api_key: "secret".into(),
+            model_name: "local".into(),
+            timeout_secs: 5,
+            persist_api_key: false,
+            allow_lan_local_http: true,
+        };
+        assert!(
+            synthesize_with_config(&public_cfg, &req).is_err(),
+            "M5 regression: allow_lan_local_http permitted public plain HTTP endpoint!"
+        );
+        assert!(validate_provider_endpoint(
+            AiFontProviderKind::LocalHttp,
+            "http://192.168.1.50:8090/v1/synthesize-font",
+            true
+        )
+        .is_ok());
+        assert!(validate_provider_endpoint(
+            AiFontProviderKind::LocalHttp,
+            "http://8.8.8.8:8090/v1/synthesize-font",
+            true
+        )
+        .is_err());
+
+        // M6: Fractional scale 202x100 -> 228x152 framing canvas -> 1536x1024 cloud response.
+        // Paint bright magenta matte and pure green 1px outline around the paper strip;
+        // inward rounding (`ceil` start, `floor` end) MUST exclude every single matte/outline pixel!
+        let (_, Some(fr)) =
+            prepare_cloud_framed_background(&req.clean_background_png, 202, 100).unwrap()
+        else {
+            panic!("Expected 3:2 framing for 202x100 strip");
+        };
+        assert_eq!((fr.canvas_w, fr.canvas_h), (228, 152));
+        let (cw, ch) = (1536u32, 1024u32);
+        let mut frac_img = RgbaImage::from_pixel(cw, ch, Rgba([255, 0, 255, 255]));
+        let sx = cw as f64 / fr.canvas_w as f64;
+        let sy = ch as f64 / fr.canvas_h as f64;
+        let px0 = (fr.pad_x as f64 * sx).ceil() as u32;
+        let py0 = (fr.pad_y as f64 * sy).ceil() as u32;
+        let px1 = ((fr.pad_x + fr.placed_w) as f64 * sx).floor() as u32;
+        let py1 = ((fr.pad_y + fr.placed_h) as f64 * sy).floor() as u32;
+        for y in py0..py1 {
+            for x in px0..px1 {
+                frac_img.put_pixel(x, y, Rgba([252, 249, 240, 255]));
+            }
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        frac_img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+        let resp = decode_and_normalize_response_image_with_framing(
+            &b64,
+            202,
+            100,
+            Some(&fr),
+            "OpenAI API",
+        )
+        .unwrap();
+        for px in resp.rgba_pixels.chunks_exact(4) {
+            assert!(
+                px[0] >= 245 && px[1] >= 240 && px[2] >= 230,
+                "M6 regression: magenta matte pixel {px:?} leaked during fractional 202x100 -> 1536x1024 crop!"
             );
         }
     }

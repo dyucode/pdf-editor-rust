@@ -8,7 +8,7 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::RgbImage;
 use lopdf::{Document, LoadOptions};
 
-use crate::content::{interpret_page, reconstruct_paragraphs, LayoutGranularity};
+use crate::content::{reconstruct_paragraphs, LayoutGranularity};
 use crate::document::{BlockId, DocumentId, DocumentSession, RevisionId};
 use crate::export::materialize::materialize_revision_for_page;
 use crate::typography::FontCatalog;
@@ -89,15 +89,16 @@ pub fn open_pdf_session(
         raw_pdf_bytes
     };
 
-    let page_count = doc.get_pages().len() as u32;
+    let pages_map = doc.get_pages();
+    let page_count = pages_map.len() as u32;
     if page_count == 0 {
         return Err(PdfCoreError::Parse("PDF 页数为空".to_string()));
     }
 
     let mut all_blocks = Vec::new();
     let mut next_block_id = 1u64;
-    for page_idx in 0..page_count {
-        let interp = interpret_page(&doc, page_idx)?;
+    for (page_idx, (&_page_num, &page_id)) in pages_map.iter().enumerate() {
+        let interp = crate::content::interpret_page_with_id(&doc, page_idx as u32, page_id)?;
         let blocks = reconstruct_paragraphs(&interp, granularity, next_block_id);
         if let Some(last) = blocks.last() {
             next_block_id = last.id.0 + 1;

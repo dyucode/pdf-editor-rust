@@ -27,6 +27,10 @@ impl RevisionHistory {
             .map(|s| s.as_ref())
     }
 
+    pub fn contains_revision(&self, rev: RevisionId) -> bool {
+        self.snapshots.iter().any(|s| s.revision == rev)
+    }
+
     pub fn for_each_snapshot_mut(&mut self, mut f: impl FnMut(&mut RevisionSnapshot)) {
         for arc_snap in &mut self.snapshots {
             f(Arc::make_mut(arc_snap));

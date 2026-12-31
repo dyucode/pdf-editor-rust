@@ -614,6 +614,16 @@ impl<'a> InterpreterCtx<'a> {
 
 pub fn interpret_page(doc: &Document, page_index: u32) -> Result<InterpretedPage> {
     let page_id = resolve_page_object_id(doc, page_index)?;
+    interpret_page_with_id(doc, page_index, page_id)
+}
+
+/// Interprets `page_index` using an already-resolved `ObjectId` so multi-page document opening
+/// enumerates `doc.get_pages()` once in O(N) instead of O(N^2) (fixes M8).
+pub fn interpret_page_with_id(
+    doc: &Document,
+    page_index: u32,
+    page_id: ObjectId,
+) -> Result<InterpretedPage> {
     let box_spec = extract_page_box_spec(doc, page_id);
     let viewport = PageViewportTransform {
         spec: box_spec,

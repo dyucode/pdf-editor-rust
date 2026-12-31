@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use flate2::write::ZlibEncoder;
@@ -79,7 +79,7 @@ fn build_tounicode_cmap_bytes(cid_to_unicode: &BTreeMap<u16, String>) -> Vec<u8>
 struct PreparedSubsetFont {
     resource_name: Vec<u8>,
     font_obj_id: ObjectId,
-    orig_to_subset_gid: HashMap<u16, u16>,
+    orig_to_subset_gid: BTreeMap<u16, u16>,
     primary_unicode_for_sub_gid: BTreeMap<u16, String>,
 }
 
@@ -92,7 +92,7 @@ fn build_and_embed_subset_face(
     let mut remapper = GlyphRemapper::new();
     remapper.remap(0);
 
-    let mut orig_to_subset_gid = HashMap::new();
+    let mut orig_to_subset_gid = BTreeMap::new();
     let mut primary_unicode_for_sub_gid: BTreeMap<u16, String> = BTreeMap::new();
 
     for (orig_gid, single_glyph_uni) in used_glyphs {
@@ -289,7 +289,7 @@ pub fn embed_shaped_paragraph(
             .push((g.original_gid, single_uni));
     }
 
-    let mut prepared_faces: HashMap<FontFaceKey, PreparedSubsetFont> = HashMap::new();
+    let mut prepared_faces: BTreeMap<FontFaceKey, PreparedSubsetFont> = BTreeMap::new();
     for (idx, (fkey, pairs)) in grouped_by_face.into_iter().enumerate() {
         let entry = catalog
             .face(&fkey)

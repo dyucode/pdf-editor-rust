@@ -66,6 +66,7 @@ struct PendingSave {
 #[derive(Default)]
 struct SlotState {
     writing: bool,
+    highest_accepted_seq: u64,
     latest_completed_seq: u64,
     last_written_doc_id: Option<DocumentId>,
     last_consumed_baseline: Option<FileFingerprint>,
@@ -260,6 +261,15 @@ impl SaveCoordinator {
         self.inflight_count.load(Ordering::SeqCst) > 0
     }
 
+    /// Synchronously reserves an in-flight save slot before spawning a background save thread
+    /// so `has_inflight_saves()` is immediately true with zero spawn race window (fixes M3).
+    pub fn begin_inflight_save_guard(self: &Arc<Self>) -> InflightSaveGuard {
+        self.inflight_count.fetch_add(1, Ordering::SeqCst);
+        InflightSaveGuard {
+            coord: Arc::clone(self),
+        }
+    }
+
     pub fn latest_durable_outcome(&self, target_path: &Path) -> Option<SaveOutcome> {
         let key = normalize_dest_key(target_path);
         let slot = {
@@ -309,23 +319,27 @@ impl SaveCoordinator {
             }
         }
 
-        // R2-B4: Reject stale sequences per canonical destination independently of DocumentId!
-        if !guard.writing && guard.latest_completed_seq > request_seq {
+        // M4 & R2-B4: Reject stale sequences per canonical destination against `highest_accepted_seq`
+        // (independent of whether a newer request succeeded or failed!).
+        if !guard.writing && guard.highest_accepted_seq > request_seq {
             return match &guard.latest_outcome {
-                Some(Ok(prev_ok)) if prev_ok.doc_id == req_doc_id => Ok(prev_ok.clone()),
+                Some(Ok(prev_ok)) if prev_ok.doc_id == req_doc_id && prev_ok.request_seq >= request_seq => {
+                    Ok(prev_ok.clone())
+                }
                 _ => Err(PdfCoreError::SupersededSave),
             };
         }
 
         if guard.writing {
-            let is_stale_vs_completed = request_seq < guard.latest_completed_seq;
-            let replace_pending = !is_stale_vs_completed
+            let is_stale_vs_accepted = request_seq < guard.highest_accepted_seq;
+            let replace_pending = !is_stale_vs_accepted
                 && guard
                     .pending
                     .as_ref()
                     .map(|p| request_seq >= p.request_seq)
                     .unwrap_or(true);
             if replace_pending {
+                guard.highest_accepted_seq = guard.highest_accepted_seq.max(request_seq);
                 guard.pending = Some(PendingSave {
                     request_seq,
                     session: session_snapshot,
@@ -340,12 +354,19 @@ impl SaveCoordinator {
                     Ok(ok.clone())
                 }
                 Some(Ok(_)) => Err(PdfCoreError::SupersededSave),
-                Some(Err(err)) => Err(err.clone().into_core_error()),
+                Some(Err(err)) => {
+                    if request_seq < guard.highest_accepted_seq {
+                        Err(PdfCoreError::SupersededSave)
+                    } else {
+                        Err(err.clone().into_core_error())
+                    }
+                }
                 None => Err(PdfCoreError::SupersededSave),
             };
         }
 
         guard.writing = true;
+        guard.highest_accepted_seq = guard.highest_accepted_seq.max(request_seq);
         self.inflight_count.fetch_add(1, Ordering::SeqCst);
         let mut cur_job = PendingSave {
             request_seq,
@@ -411,7 +432,9 @@ impl SaveCoordinator {
             }
 
             if let Some(mut next_pending) = guard.pending.take() {
-                if next_pending.request_seq >= guard.latest_completed_seq {
+                if next_pending.request_seq >= guard.highest_accepted_seq
+                    && next_pending.request_seq >= guard.latest_completed_seq
+                {
                     if let Ok(outcome) = &res {
                         if next_pending.session.doc_id == cur_doc_id
                             && (next_pending.expected_baseline.is_none()
@@ -432,6 +455,16 @@ impl SaveCoordinator {
             slot.cv.notify_all();
             return res;
         }
+    }
+}
+
+pub struct InflightSaveGuard {
+    coord: Arc<SaveCoordinator>,
+}
+
+impl Drop for InflightSaveGuard {
+    fn drop(&mut self) {
+        self.coord.inflight_count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2020,5 +2053,76 @@ mod tests {
             "R2-M7 failure: red official seal polluted sampled text ink color: {:?}",
             sampled.ink_color
         );
+    }
+
+    #[test]
+    fn test_codex_m4_older_save_superseded_even_when_newer_save_fails() {
+        let dir = std::env::temp_dir().join(format!("pdf_codex_m4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("m4_dest.pdf");
+
+        let raw_pdf = build_colored_card_pdf();
+        let (mut sess_valid, _, _) =
+            open_pdf_session(DocumentId(701), raw_pdf.clone(), None, LayoutGranularity::Paragraph)
+                .unwrap();
+        let bid = sess_valid.blocks_on_page(0)[0].id;
+        let geom = sess_valid.block(bid).unwrap().geometry;
+        sess_valid.commit_block_edit(
+            bid,
+            BlockContent::Text {
+                spans: vec![RichSpan {
+                    text: "OLD-SEQ1".into(),
+                    font_family: "Helvetica".into(),
+                    font_size_pt: 14.0,
+                    color: ColorRgba::BLACK,
+                    bold: false,
+                    italic: false,
+                }],
+                line_height_factor: 1.2,
+                alignment: TextAlignment::Left,
+                auto_shrink: false,
+            },
+            geom,
+            None,
+        );
+
+        // Corrupt session (fails during materialization) for newer Seq 2
+        let sess_fail = DocumentSession::new(DocumentId(701), b"NOT_A_PDF".to_vec(), Vec::new());
+
+        let coord = Arc::new(SaveCoordinator::new());
+        let seq1 = coord.allocate_request_seq();
+        let seq2 = coord.allocate_request_seq();
+        assert!(seq2 > seq1);
+
+        // Simulate Seq 2 failing FIRST (e.g. validation/materialization error on newer save)
+        let r2 = coord.save_session_with_seq(seq2, sess_fail, &dest, None);
+        assert!(r2.is_err(), "Newer Seq 2 should fail on invalid PDF bytes");
+
+        // Now older Seq 1 arrives late; it MUST be rejected as SupersededSave and NEVER write `dest`!
+        let r1 = coord.save_session_with_seq(seq1, sess_valid.clone(), &dest, None);
+        assert!(
+            matches!(r1, Err(PdfCoreError::SupersededSave)),
+            "M4 regression: older Seq 1 succeeded or returned wrong error after newer Seq 2 failed: {r1:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "M4 regression: older Seq 1 wrote file to disk after newer Seq 2 failed!"
+        );
+
+        // A brand-new Seq 3 MUST still succeed cleanly!
+        let seq3 = coord.allocate_request_seq();
+        let r3 = coord.save_session_with_seq(seq3, sess_valid, &dest, None);
+        assert!(r3.is_ok(), "Seq 3 should succeed after Seq 2 failed: {r3:?}");
+        assert!(validate_pdf_bytes(&fs::read(&dest).unwrap()).is_ok());
+
+        // Also test begin_inflight_save_guard synchronously flips has_inflight_saves()
+        assert!(!coord.has_inflight_saves());
+        let guard = coord.begin_inflight_save_guard();
+        assert!(coord.has_inflight_saves());
+        drop(guard);
+        assert!(!coord.has_inflight_saves());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

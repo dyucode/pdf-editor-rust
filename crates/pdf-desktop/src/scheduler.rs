@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -98,6 +99,7 @@ pub enum WorkerResultPayload {
     Bitmap(RgbaBitmap),
     OcrBlocks(Vec<EditableBlock>),
     OcrUnavailable(String),
+    OcrFailed(String),
     PageGlyphAtlas {
         atlas_gen: u64,
         atlas: pdf_core::scan::PageGlyphAtlas,
@@ -126,7 +128,12 @@ pub struct ActiveViewIdentity {
 }
 
 pub fn is_job_result_fresh(key: &JobKey, active: &ActiveViewIdentity) -> bool {
-    if matches!(key.kind, JobKind::PageGlyphAtlas { .. }) {
+    // M10: User-requested `RegionOcr` (including marquee erase) and `PageGlyphAtlas` are
+    // document-scoped so intervening edits or consecutive erases never silently drop them!
+    if matches!(
+        key.kind,
+        JobKind::PageGlyphAtlas { .. } | JobKind::RegionOcr { .. }
+    ) {
         return key.doc_id == active.doc_id && key.generation >= active.min_generation;
     }
     key.doc_id == active.doc_id
@@ -212,6 +219,7 @@ impl Default for SharedQueues {
 
 pub struct PriorityScheduler {
     shared: Arc<(Mutex<SharedQueues>, Condvar)>,
+    shutdown_flag: Arc<AtomicBool>,
     rx: Receiver<CompletedJob>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -223,6 +231,7 @@ impl PriorityScheduler {
         extra_fonts_dir: Option<PathBuf>,
     ) -> Self {
         let shared = Arc::new((Mutex::new(SharedQueues::default()), Condvar::new()));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
         // Spawn 2 priority workers: worker 0 prioritizes interactive rendering (`P0/P1`),
@@ -230,6 +239,7 @@ impl PriorityScheduler {
         let mut workers = Vec::with_capacity(2);
         for worker_idx in 0..2 {
             let shared_cl = shared.clone();
+            let shutdown_cl = shutdown_flag.clone();
             let tx_cl = tx.clone();
             let ctx_cl = egui_ctx.clone();
             let models_cl = models_dir.clone();
@@ -238,7 +248,15 @@ impl PriorityScheduler {
             let handle = thread::Builder::new()
                 .name(format!("pdf-worker-{worker_idx}"))
                 .spawn(move || {
-                    worker_loop(shared_cl, tx_cl, ctx_cl, models_cl, fonts_cl, allow_ocr);
+                    worker_loop(
+                        shared_cl,
+                        shutdown_cl,
+                        tx_cl,
+                        ctx_cl,
+                        models_cl,
+                        fonts_cl,
+                        allow_ocr,
+                    );
                 })
                 .expect("spawn pdf-worker thread");
             workers.push(handle);
@@ -246,6 +264,7 @@ impl PriorityScheduler {
 
         Self {
             shared,
+            shutdown_flag,
             rx,
             workers,
         }
@@ -318,6 +337,7 @@ impl PriorityScheduler {
 
 impl Drop for PriorityScheduler {
     fn drop(&mut self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
         {
             let (lock, cv) = &*self.shared;
             let mut guard = lock.lock().unwrap();
@@ -346,6 +366,7 @@ fn pop_next_job(queues: &mut SharedQueues, allow_ocr: bool) -> Option<ScheduledJ
 
 fn worker_loop(
     shared: Arc<(Mutex<SharedQueues>, Condvar)>,
+    shutdown_flag: Arc<AtomicBool>,
     tx: Sender<CompletedJob>,
     egui_ctx: Option<egui::Context>,
     models_dir: Option<PathBuf>,
@@ -362,7 +383,7 @@ fn worker_loop(
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap();
             loop {
-                if guard.shutdown {
+                if guard.shutdown || shutdown_flag.load(Ordering::SeqCst) {
                     return;
                 }
                 if let Some(j) = pop_next_job(&mut guard, allow_ocr) {
@@ -379,6 +400,7 @@ fn worker_loop(
             &mut ocr_error,
             &mut ocr_attempted,
             models_dir.as_deref(),
+            &shutdown_flag,
         );
 
         let _ = tx.send(CompletedJob {
@@ -430,6 +452,7 @@ fn execute_job(
     ocr_error: &mut Option<String>,
     ocr_attempted: &mut bool,
     models_dir: Option<&std::path::Path>,
+    shutdown_flag: &AtomicBool,
 ) -> WorkerResultPayload {
     let key = job.key;
     match &job.request {
@@ -510,6 +533,9 @@ fn execute_job(
             }
         }
         WorkerRequest::PageOcr { session } => {
+            if shutdown_flag.load(Ordering::SeqCst) {
+                return WorkerResultPayload::OcrFailed("后台任务已取消".into());
+            }
             ensure_ocr_loaded(ocr_engine, ocr_error, ocr_attempted, models_dir);
             let Some(ocr) = ocr_engine.as_ref() else {
                 let reason = ocr_error
@@ -517,11 +543,22 @@ fn execute_job(
                     .unwrap_or_else(|| "未找到 assets/models 离线 PP-OCRv4 模型".to_string());
                 return WorkerResultPayload::OcrUnavailable(reason);
             };
-            let Ok(bmp) =
-                PageRenderer::render_full_page_pdf_bytes(&session.source_bytes, key.page_index, 180.0)
-            else {
-                return WorkerResultPayload::OcrBlocks(Vec::new());
+            if shutdown_flag.load(Ordering::SeqCst) {
+                return WorkerResultPayload::OcrFailed("后台任务已取消".into());
+            }
+            let bmp = match PageRenderer::render_full_page_pdf_bytes(
+                &session.source_bytes,
+                key.page_index,
+                180.0,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    return WorkerResultPayload::OcrFailed(format!("渲染待识别扫描页失败：{e}"));
+                }
             };
+            if shutdown_flag.load(Ordering::SeqCst) {
+                return WorkerResultPayload::OcrFailed("后台任务已取消".into());
+            }
             let rgb = bmp.to_rgb_image();
             let (pw_pt, ph_pt) = page_dimensions_from_bytes(&session.source_bytes, key.page_index);
             let sx = pw_pt / rgb.width().max(1) as f64;
@@ -539,12 +576,19 @@ fn execute_job(
                 })
                 .unwrap_or_default();
 
-            let Ok((boxes, _)) = ocr.detect_and_recognize(&rgb) else {
-                return WorkerResultPayload::OcrBlocks(Vec::new());
+            let (boxes, _) = match ocr.detect_and_recognize(&rgb) {
+                Ok(r) => r,
+                Err(e) => {
+                    return WorkerResultPayload::OcrFailed(format!("离线 OCR 推理失败：{e}"));
+                }
             };
 
             let mut out_blocks = Vec::with_capacity(boxes.len());
             for (idx, ob) in boxes.into_iter().enumerate() {
+                // N5: Cooperative shutdown check inside per-box font fitting loop!
+                if shutdown_flag.load(Ordering::SeqCst) {
+                    return WorkerResultPayload::OcrFailed("后台任务已取消".into());
+                }
                 let rect_pt = RectPt::new(
                     ob.pixel_rect.x0 * sx,
                     ob.pixel_rect.y0 * sy,

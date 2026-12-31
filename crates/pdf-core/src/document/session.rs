@@ -44,7 +44,7 @@ impl DocumentSession {
             revision: RevisionId(0),
             blocks: map,
         };
-        let mut out = Self {
+        let out = Self {
             doc_id,
             source_bytes: Arc::from(source_bytes.into_boxed_slice()),
             history: RevisionHistory::new(initial),
@@ -56,8 +56,33 @@ impl DocumentSession {
             next_z_order: max_z + 1,
             saved_revision: RevisionId(0),
         };
-        let init_blocks = out.history.current().blocks.clone();
-        out.record_frozen_atlas_cutoff_if_needed(RevisionId(0), &init_blocks);
+        let mut out = out;
+        let init_blocks = &out.history.current().blocks;
+        let mut init_pages = Vec::new();
+        for b in init_blocks.values() {
+            if b.dirty
+                && b.current != BlockContent::Deleted
+                && b.scan_params.prefer_same_page_glyphs
+                && b.active_synthesized_patch().is_none()
+            {
+                let p = b.source.page_index();
+                if !init_pages.contains(&p) {
+                    init_pages.push(p);
+                }
+            }
+        }
+        for p in init_pages {
+            let max_id = init_blocks
+                .values()
+                .filter(|b| {
+                    b.source.page_index() == p
+                        && matches!(b.source, SourceAnchor::ScanRegion { .. })
+                })
+                .map(|b| b.id.0)
+                .max()
+                .unwrap_or(0);
+            out.frozen_atlas_cutoffs.insert((RevisionId(0), p), max_id);
+        }
         out
     }
 
@@ -75,35 +100,78 @@ impl DocumentSession {
             .unwrap_or(0)
     }
 
-    fn record_frozen_atlas_cutoff_if_needed(
+    fn max_live_frozen_id(&self, page_index: u32) -> u64 {
+        self.frozen_atlas_cutoffs
+            .iter()
+            .filter(|((rev, p), _)| *p == page_index && self.history.contains_revision(*rev))
+            .map(|(_, &cut)| cut)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Centralized revision creator: prunes discarded redo-branch cutoffs, inherits all parent
+    /// revision frozen atlas cutoffs unchanged, and refreshes ONLY pages explicitly requested in
+    /// `refresh_atlas_pages` (fixes B1 & M1).
+    fn push_revision(
         &mut self,
-        rev: RevisionId,
-        blocks: &BTreeMap<BlockId, EditableBlock>,
-    ) {
-        let mut pages_needing_freeze = Vec::new();
-        for b in blocks.values() {
-            if b.dirty
-                && b.scan_params.prefer_same_page_glyphs
-                && b.active_synthesized_patch().is_none()
-            {
-                let p = b.source.page_index();
-                if !pages_needing_freeze.contains(&p) {
-                    pages_needing_freeze.push(p);
-                }
+        next_blocks: BTreeMap<BlockId, EditableBlock>,
+        refresh_atlas_pages: &[u32],
+    ) -> RevisionId {
+        let parent_rev = self.current_revision();
+        let rev = RevisionId(self.next_revision_num);
+        self.next_revision_num += 1;
+
+        self.history.push(RevisionSnapshot {
+            revision: rev,
+            blocks: next_blocks,
+        });
+
+        // Prune cutoffs belonging to discarded redo branches
+        let live_revs: Vec<RevisionId> = self
+            .frozen_atlas_cutoffs
+            .keys()
+            .map(|(r, _)| *r)
+            .filter(|r| self.history.contains_revision(*r))
+            .collect();
+        self.frozen_atlas_cutoffs
+            .retain(|(r, _), _| live_revs.contains(r));
+
+        // Inherit every parent revision cutoff verbatim
+        let inherited: Vec<(u32, u64)> = self
+            .frozen_atlas_cutoffs
+            .iter()
+            .filter(|((r, _), _)| *r == parent_rev)
+            .map(|((_, p), &cut)| (*p, cut))
+            .collect();
+        for (p, cut) in inherited {
+            self.frozen_atlas_cutoffs.insert((rev, p), cut);
+        }
+
+        // Refresh or establish cutoffs ONLY for explicitly targeted pages
+        let cur_blocks = &self.history.current().blocks;
+        for &p in refresh_atlas_pages {
+            let needs_freeze = cur_blocks.values().any(|b| {
+                b.source.page_index() == p
+                    && b.dirty
+                    && b.current != BlockContent::Deleted
+                    && b.scan_params.prefer_same_page_glyphs
+                    && b.active_synthesized_patch().is_none()
+            });
+            if needs_freeze {
+                let max_id = cur_blocks
+                    .values()
+                    .filter(|b| {
+                        b.source.page_index() == p
+                            && matches!(b.source, SourceAnchor::ScanRegion { .. })
+                    })
+                    .map(|b| b.id.0)
+                    .max()
+                    .unwrap_or(0);
+                self.frozen_atlas_cutoffs.insert((rev, p), max_id);
             }
         }
-        for p in pages_needing_freeze {
-            let max_id = blocks
-                .values()
-                .filter(|b| {
-                    b.source.page_index() == p
-                        && matches!(b.source, SourceAnchor::ScanRegion { .. })
-                })
-                .map(|b| b.id.0)
-                .max()
-                .unwrap_or(0);
-            self.frozen_atlas_cutoffs.insert((rev, p), max_id);
-        }
+
+        rev
     }
 
     pub fn ocr_atlas_generation(&self) -> u64 {
@@ -241,23 +309,27 @@ impl DocumentSession {
         ocr_blocks: Vec<EditableBlock>,
         protected_block: Option<BlockId>,
     ) {
+        // M2: Use a single consistent preservation predicate covering dirty, protected,
+        // hidden-OCR-paired, AND live frozen-cutoff blocks so clean frozen OCR blocks are never duplicated!
+        let max_frozen_id = self.max_live_frozen_id(page_index);
+        let is_preserved = |b: &EditableBlock| -> bool {
+            b.dirty
+                || Some(b.id) == protected_block
+                || b.id.0 <= max_frozen_id
+                || matches!(
+                    &b.source,
+                    SourceAnchor::ScanRegion {
+                        hidden_ocr_glyph_ids,
+                        ..
+                    } if !hidden_ocr_glyph_ids.is_empty()
+                )
+        };
         let existing_preserved_rects: Vec<crate::geometry::RectPt> = self
             .history
             .current()
             .blocks
             .values()
-            .filter(|b| {
-                b.source.page_index() == page_index
-                    && (b.dirty
-                        || Some(b.id) == protected_block
-                        || matches!(
-                            &b.source,
-                            SourceAnchor::ScanRegion {
-                                hidden_ocr_glyph_ids,
-                                ..
-                            } if !hidden_ocr_glyph_ids.is_empty()
-                        ))
-            })
+            .filter(|b| b.source.page_index() == page_index && is_preserved(b))
             .map(|b| b.geometry.page_bounds())
             .collect();
 
@@ -275,28 +347,12 @@ impl DocumentSession {
             self.baseline_scan_params.insert(blk.id, blk.scan_params);
             assigned.push(blk);
         }
-        let max_frozen_id = self
-            .frozen_atlas_cutoffs
-            .iter()
-            .filter(|((_, p), _)| *p == page_index)
-            .map(|(_, &cut)| cut)
-            .max()
-            .unwrap_or(0);
         self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
         self.history.for_each_snapshot_mut(|snap| {
             snap.blocks.retain(|_, existing| {
-                let is_replaceable_pure_ocr = existing.id.0 > max_frozen_id
-                    && existing.source.page_index() == page_index
+                let is_replaceable_pure_ocr = existing.source.page_index() == page_index
                     && existing.engine == BlockEngineKind::ScannedImage
-                    && !existing.dirty
-                    && Some(existing.id) != protected_block
-                    && !matches!(
-                        &existing.source,
-                        SourceAnchor::ScanRegion {
-                            hidden_ocr_glyph_ids,
-                            ..
-                        } if !hidden_ocr_glyph_ids.is_empty()
-                    );
+                    && !is_preserved(existing);
                 !is_replaceable_pure_ocr
             });
             for blk in &assigned {
@@ -369,15 +425,18 @@ impl DocumentSession {
         self.next_z_order += 1;
         let is_dirty = self.compute_block_dirty(blk);
         blk.dirty = is_dirty;
+        let should_refresh_atlas = is_dirty
+            && blk.current != BlockContent::Deleted
+            && blk.scan_params.prefer_same_page_glyphs
+            && blk.active_synthesized_patch().is_none();
 
-        let rev = RevisionId(self.next_revision_num);
-        self.next_revision_num += 1;
-        self.record_frozen_atlas_cutoff_if_needed(rev, &next_blocks);
-        self.history.push(RevisionSnapshot {
-            revision: rev,
-            blocks: next_blocks,
-        });
-        Some(rev)
+        let refresh_pages: [u32; 1] = [page_idx];
+        let refresh_slice = if should_refresh_atlas {
+            &refresh_pages[..]
+        } else {
+            &[]
+        };
+        Some(self.push_revision(next_blocks, refresh_slice))
     }
 
     pub fn commit_block_synthesized_patch(
@@ -397,21 +456,25 @@ impl DocumentSession {
         }
         let mut next_blocks = self.history.current().blocks.clone();
         let blk = next_blocks.get_mut(&id)?;
+        let page_idx = blk.source.page_index();
         blk.synthesized_patch = normalized;
         blk.version += 1;
         blk.z_order = self.next_z_order;
         self.next_z_order += 1;
         let is_dirty = self.compute_block_dirty(blk);
         blk.dirty = is_dirty;
+        let should_refresh_atlas = is_dirty
+            && blk.current != BlockContent::Deleted
+            && blk.scan_params.prefer_same_page_glyphs
+            && blk.active_synthesized_patch().is_none();
 
-        let rev = RevisionId(self.next_revision_num);
-        self.next_revision_num += 1;
-        self.record_frozen_atlas_cutoff_if_needed(rev, &next_blocks);
-        self.history.push(RevisionSnapshot {
-            revision: rev,
-            blocks: next_blocks,
-        });
-        Some(rev)
+        let refresh_pages: [u32; 1] = [page_idx];
+        let refresh_slice = if should_refresh_atlas {
+            &refresh_pages[..]
+        } else {
+            &[]
+        };
+        Some(self.push_revision(next_blocks, refresh_slice))
     }
 
     pub fn delete_block(&mut self, id: BlockId) -> Option<RevisionId> {
@@ -462,16 +525,20 @@ impl DocumentSession {
         block.dirty = true;
         block.version = 1;
 
+        let page_idx = block.source.page_index();
+        let should_refresh_atlas = block.current != BlockContent::Deleted
+            && block.scan_params.prefer_same_page_glyphs
+            && block.active_synthesized_patch().is_none();
         let mut next_blocks = self.history.current().blocks.clone();
         next_blocks.insert(id, block);
         self.ocr_atlas_generation = self.ocr_atlas_generation.wrapping_add(1);
-        let rev = RevisionId(self.next_revision_num);
-        self.next_revision_num += 1;
-        self.record_frozen_atlas_cutoff_if_needed(rev, &next_blocks);
-        self.history.push(RevisionSnapshot {
-            revision: rev,
-            blocks: next_blocks,
-        });
+        let refresh_pages: [u32; 1] = [page_idx];
+        let refresh_slice = if should_refresh_atlas {
+            &refresh_pages[..]
+        } else {
+            &[]
+        };
+        let rev = self.push_revision(next_blocks, refresh_slice);
         (id, rev)
     }
 
@@ -508,12 +575,7 @@ impl DocumentSession {
 
         let mut next_blocks = self.history.current().blocks.clone();
         next_blocks.insert(id, blk);
-        let rev = RevisionId(self.next_revision_num);
-        self.next_revision_num += 1;
-        self.history.push(RevisionSnapshot {
-            revision: rev,
-            blocks: next_blocks,
-        });
+        let rev = self.push_revision(next_blocks, &[]);
         (id, rev)
     }
 
